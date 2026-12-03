@@ -102,18 +102,17 @@ Let $N$ = number of dynamic bodies, $R$ = spatial resolution per axis (for Octre
 
 ## 5. AI Usage Log (What AI Helped With, Got Wrong, and How We Fixed It)
 
-1. **Proposal Review & Duplicate-Draft Catch:**
-   - Used AI to review early PDF drafts of the project proposal. It flagged merged duplicate sections across pages and imprecise complexity claims (e.g., stating $O(\log R)$ without defining $R$ or distinguishing single-operation bounds from $O(N \log N + k)$ broad-phase detection, and missing a `maxDepth` termination guard).
-2. **Initial Octree Over-Allocation & Threshold Tuning (`std::vector` per node + `maxObjectsPerNode = 8`):**
+
+1. **Initial Octree Over-Allocation & Threshold Tuning (`std::vector` per node + `maxObjectsPerNode = 8`):**
    - *What went wrong:* The first generated `Octree` stored a separate `std::vector<uint32_t>` inside every `OctreeNode` and used `maxObjectsPerNode = 8`. On 10,000 objects, `rebuild()` allocated and freed thousands of small heap vectors per frame (~`4.8 ms` build time) and exploded to `10,801` nodes (`1,022.8 KB`—*more* memory than `Grid(32)` at `830.8 KB`!).
    - *How we fixed it:* Refactored `Octree` to use flat `nodes_` and `entries_` pools (zero per-node heap allocations) and tuned `maxObjectsPerNode` from `8` to `16`, dropping Clustered `N = 10,000` Octree memory to `~280–317 KB` (`1,561–1,990` nodes).
-3. **Clustered Benchmark Dispersion Bug (`Clustered` drifting into `Uniform`):**
+2. **Clustered Benchmark Dispersion Bug (`Clustered` drifting into `Uniform`):**
    - *What went wrong:* The initial `Clustered` generator gave clustered asteroids random outward velocities up to `25 units/s` with no central pull. Over 120 frames, the clusters dispersed across the arena (`final pairs` dropped from `9,985` to `1,609`), turning the "Clustered" test into a semi-uniform cloud where `Grid(32)` beat the Octree (`3.51 ms` vs. `6.08 ms`).
    - *How we fixed it:* Replaced random outward velocities with tangential orbital velocities + a symplectic-Euler central pull (`SimulationScene` + `clusterOrbitStiffness`) in a `$2000^3$` sector so clusters stay genuinely dense over long runs.
-4. **CMake `.gitignore` Template Hiding `Makefile`:**
+3. **CMake `.gitignore` Template Hiding `Makefile`:**
    - *What went wrong:* The GitHub C++ `.gitignore` template ignored `Makefile` (line 50), silently hiding our hand-written `Makefile` from `git status` before pushing.
    - *How we fixed it:* Audited `git ls-files` and `git check-ignore`, removed `Makefile` from `.gitignore`, and kept local IDE/CSV artifacts (`.vscode/`, `compile_commands.json`, `benchmarks/results.csv`) ignored.
-5. **Editor IntelliSense Errors in `octree.cpp`:**
+4. **Editor IntelliSense Errors in `octree.cpp`:**
    - *What went wrong:* Opening `src/octree.cpp` showed cascading `#include "octree.hpp"` and C++17 errors in the IDE even though `make` passed cleanly.
    - *How we fixed it:* Diagnosed missing language-server flags (`-Iinclude -std=c++17`) and generated `compile_commands.json` + `.clangd` + `.vscode/c_cpp_properties.json`, verified with `clangd --check`.
 
