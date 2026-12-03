@@ -8,8 +8,20 @@ CORE_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(CORE_SRCS))
 MAIN_BIN := $(BUILD_DIR)/octree_sim
 TEST_BIN := $(BUILD_DIR)/test_collision
 BENCH_BIN := $(BUILD_DIR)/benchmark_spatial
+DEMO_BIN := $(BUILD_DIR)/octree_demo
 
-.PHONY: all test bench run clean
+RAYLIB_DIR := third_party/raylib
+RAYLIB_INC := -isystem $(RAYLIB_DIR)/src
+RAYLIB_LIB := $(RAYLIB_DIR)/src/libraylib.a
+
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+    RAYLIB_SYS_LIBS := -framework OpenGL -framework Cocoa -framework IOKit -framework CoreVideo
+else
+    RAYLIB_SYS_LIBS := -lGL -lm -lpthread -ldl -lrt -lX11
+endif
+
+.PHONY: all test bench run demo setup-raylib clean
 
 all: $(MAIN_BIN) $(TEST_BIN) $(BENCH_BIN)
 
@@ -27,6 +39,18 @@ $(TEST_BIN): $(BUILD_DIR)/octree.o $(BUILD_DIR)/uniform_grid.o tests/test_collis
 
 $(BENCH_BIN): $(CORE_OBJS) benchmarks/benchmark_spatial.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $^ -o $@
+
+setup-raylib:
+	bash scripts/setup_raylib.sh
+
+$(RAYLIB_LIB):
+	$(MAKE) setup-raylib
+
+$(DEMO_BIN): $(CORE_OBJS) src/demo_raylib.cpp $(RAYLIB_LIB) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(RAYLIB_INC) $(CORE_OBJS) src/demo_raylib.cpp $(RAYLIB_LIB) $(RAYLIB_SYS_LIBS) -o $@
+
+demo: $(DEMO_BIN)
+	./$(DEMO_BIN)
 
 run: $(MAIN_BIN)
 	./$(MAIN_BIN)

@@ -53,6 +53,7 @@ compile_commands.json
 # Local IDE & generated benchmark outputs
 .vscode/
 benchmarks/results.csv
+third_party/raylib/
 
 # Temporary files
 *.tmp
