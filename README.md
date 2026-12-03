@@ -34,5 +34,6 @@ make clean         # Remove build artifacts
 - `V`: Toggle spatial wireframe overlay (Octree octants / Grid cells)
 - `H`: Toggle collision highlighting
 - `F`: Toggle `Chase Ship` vs. `Sector Orbit` camera
+- `C`: Toggle full vs. compact tactical cockpit HUD
 - `Space` / `Left Click`: Fire twin wing-tip plasma blasters (swept `queryAABB` hit detection + target lock)
 - `W`/`S`, `A`/`D`, `Up`/`Down`, `Q`/`E`, `Shift`: Fly ship (`R` reset, `P` pause)

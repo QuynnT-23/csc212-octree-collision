@@ -426,6 +426,564 @@ Matrix bodyToTransform(const Body& b) {
     return m;
 }
 
+float wrapDegrees360(float deg) {
+    float r = std::fmod(deg, 360.0f);
+    if (r < 0.0f) {
+        r += 360.0f;
+    }
+    return r;
+}
+
+float wrapDegrees180(float deg) {
+    float r = wrapDegrees360(deg);
+    if (r > 180.0f) {
+        r -= 360.0f;
+    }
+    return r;
+}
+
+void drawHudFrame(int x, int y, int w, int h, Color accent, unsigned char bgAlpha = 205) {
+    DrawRectangle(x, y, w, h, {8, 13, 24, bgAlpha});
+    DrawRectangleLines(x, y, w, h, {45, 74, 118, 170});
+
+    const int len = 11;
+    const int t = 2;
+    // Top-left
+    DrawRectangle(x, y, len, t, accent);
+    DrawRectangle(x, y, t, len, accent);
+    // Top-right
+    DrawRectangle(x + w - len, y, len, t, accent);
+    DrawRectangle(x + w - t, y, t, len, accent);
+    // Bottom-left
+    DrawRectangle(x, y + h - t, len, t, accent);
+    DrawRectangle(x, y + h - len, t, len, accent);
+    // Bottom-right
+    DrawRectangle(x + w - len, y + h - t, len, t, accent);
+    DrawRectangle(x + w - t, y + h - len, t, len, accent);
+}
+
+void drawProgressBar(int x, int y, int w, int h, float frac, Color fill, Color bg) {
+    const float clamped = std::clamp(frac, 0.0f, 1.0f);
+    DrawRectangle(x, y, w, h, bg);
+    const int fillW = static_cast<int>(std::round(static_cast<float>(w) * clamped));
+    if (fillW > 0) {
+        DrawRectangle(x, y, fillW, h, fill);
+    }
+    DrawRectangleLines(x, y, w, h, {70, 105, 150, 160});
+}
+
+void drawSolverPanel(SolverKind solver,
+                     DistributionMode distMode,
+                     std::size_t bodyCount,
+                     double buildMs,
+                     double queryMs,
+                     const BroadPhaseStats& stats,
+                     std::size_t pairCount,
+                     bool chaseCamera,
+                     bool showWireframes,
+                     bool highlightCollisions,
+                     bool paused) {
+    const int x = 16;
+    const int y = 16;
+    const int w = 456;
+    const int h = 238;
+    const Color sCol = solverColor(solver);
+
+    drawHudFrame(x, y, w, h, sCol);
+
+    // Header bar
+    DrawRectangle(x + 2, y + 2, w - 4, 30, {16, 26, 46, 220});
+    DrawText(TextFormat("SOLVER [TAB]: %s", solverName(solver)), x + 12, y + 8, 17, sCol);
+    if (paused) {
+        DrawRectangle(x + w - 76, y + 6, 66, 20, {200, 60, 60, 210});
+        DrawText("PAUSED", x + w - 70, y + 9, 13, WHITE);
+    }
+
+    // FPS & frame budget bar (against 60 FPS = 16.67 ms)
+    const int fps = GetFPS();
+    const float frameMs = GetFrameTime() * 1000.0f;
+    const Color fpsCol = (fps >= 55) ? GREEN : ((fps >= 30) ? GOLD : RED);
+    DrawText(TextFormat("FPS %d", fps), x + 12, y + 40, 20, fpsCol);
+    DrawText(TextFormat("Frame %.2f ms", frameMs), x + 108, y + 43, 15, LIGHTGRAY);
+    drawProgressBar(x + 235, y + 45, w - 249, 10, static_cast<float>(fps) / 120.0f, fpsCol, {20, 30, 48, 220});
+
+    // Mode & body count
+    DrawText(TextFormat("Mode [M]: %s", (distMode == DistributionMode::Clustered ? "Clustered Orbit" : "Uniform Scatter")),
+             x + 12, y + 70, 15, RAYWHITE);
+    DrawText(TextFormat("Bodies [+/-]: %zu", bodyCount), x + 292, y + 70, 15, Color{150, 220, 255, 255});
+
+    // Broad-phase Build vs Query split bar
+    const double totalMs = buildMs + queryMs;
+    DrawText(TextFormat("Broad-Phase: Build %.2f ms  |  Query %.2f ms  |  Total %.2f ms",
+                        buildMs, queryMs, totalMs),
+             x + 12, y + 96, 14, SKYBLUE);
+
+    const int barX = x + 12;
+    const int barY = y + 116;
+    const int barW = w - 24;
+    const int barH = 10;
+    DrawRectangle(barX, barY, barW, barH, {18, 28, 45, 220});
+    constexpr double kBudgetMs = 16.67;
+    const float buildFrac = static_cast<float>(std::min(1.0, buildMs / kBudgetMs));
+    const float queryFrac = static_cast<float>(std::min(1.0 - buildFrac, queryMs / kBudgetMs));
+    const int buildPx = static_cast<int>(std::round(buildFrac * static_cast<float>(barW)));
+    const int queryPx = static_cast<int>(std::round(queryFrac * static_cast<float>(barW)));
+    if (buildPx > 0) {
+        DrawRectangle(barX, barY, buildPx, barH, {70, 195, 255, 235});
+    }
+    if (queryPx > 0) {
+        DrawRectangle(barX + buildPx, barY, queryPx, barH, sCol);
+    }
+    DrawRectangleLines(barX, barY, barW, barH, {70, 105, 150, 160});
+
+    // Structural & collision stats
+    DrawText(TextFormat("Memory: %.1f KB   |   Units: %zu   |   Active: %zu",
+                        static_cast<double>(stats.memoryBytes) / 1024.0,
+                        stats.structureUnits,
+                        stats.activeUnits),
+             x + 12, y + 136, 15, LIGHTGRAY);
+
+    DrawText(TextFormat("Candidate Checks: %zu   |   Colliding Pairs: %zu",
+                        stats.candidateChecks, pairCount),
+             x + 12, y + 162, 15, ORANGE);
+
+    DrawText(TextFormat("Cam [F]: %s   |   Grid [V]: %s   |   Hits [H]: %s",
+                        chaseCamera ? "Chase" : "Orbit",
+                        showWireframes ? "ON" : "OFF",
+                        highlightCollisions ? "ON" : "OFF"),
+             x + 12, y + 188, 15, Color{170, 210, 245, 255});
+
+    DrawText("HUD [C]: Full   |   Pause [P]   |   Reset [R]",
+             x + 12, y + 213, 14, {140, 160, 185, 255});
+}
+
+void drawCombatPanel(int screenW,
+                     int score,
+                     int destroyedCount,
+                     int combo,
+                     float comboTimer,
+                     float fireCooldown,
+                     std::size_t activeBolts) {
+    const int w = 264;
+    const int h = 136;
+    const int x = screenW - w - 16;
+    const int y = 16;
+
+    const Color accent = (combo >= 4) ? Color{255, 195, 65, 255} : Color{90, 225, 255, 255};
+    drawHudFrame(x, y, w, h, accent);
+
+    DrawRectangle(x + 2, y + 2, w - 4, 26, {16, 26, 46, 220});
+    DrawText("TACTICAL COMBAT", x + 12, y + 7, 15, {160, 210, 255, 255});
+
+    DrawText(TextFormat("SCORE  %d", score), x + 12, y + 36, 22, GOLD);
+    DrawText(TextFormat("Blasted: %d", destroyedCount), x + 12, y + 66, 16, RAYWHITE);
+
+    const Color comboCol = (combo >= 8) ? Color{255, 110, 220, 255}
+                         : ((combo >= 4) ? GOLD : Color{110, 240, 255, 255});
+    const char* comboStr = TextFormat("x%d", combo);
+    const int comboW = MeasureText(comboStr, 22);
+    DrawText(comboStr, x + w - 12 - comboW, y + 62, 22, comboCol);
+
+    // Combo decay timer bar (max 2.5s)
+    drawProgressBar(x + 12, y + 90, w - 24, 7, comboTimer / 2.5f, comboCol, {20, 30, 48, 220});
+
+    // Blaster cadence readiness bar (max cooldown 0.11s)
+    const float readyFrac = 1.0f - std::clamp(fireCooldown / 0.11f, 0.0f, 1.0f);
+    DrawText(TextFormat("BLASTER %s  |  Bolts: %zu",
+                        (fireCooldown <= 0.005f) ? "RDY" : "CYC",
+                        activeBolts),
+             x + 12, y + 106, 14, LIGHTGRAY);
+    drawProgressBar(x + 188, y + 109, w - 200, 8, readyFrac, {90, 245, 255, 255}, {20, 30, 48, 220});
+}
+
+void drawCompassTape(const PlayerShip& ship,
+                     const SimulationScene& scene,
+                     DistributionMode distMode,
+                     int screenW,
+                     bool chaseCamera,
+                     bool paused) {
+    const int w = (screenW >= 1360) ? 360 : std::max(220, screenW - 800);
+    const int h = 44;
+    const int x = screenW / 2 - w / 2;
+    const int y = 16;
+
+    drawHudFrame(x, y, w, h, {90, 200, 255, 220}, 190);
+
+    const float headingDeg = wrapDegrees360(-ship.yaw * RAD2DEG);
+    const int centerX = x + w / 2;
+    constexpr float kPxPerDeg = 3.2f;
+    constexpr float kHalfFovDeg = 52.0f;
+
+    BeginScissorMode(x + 6, y + 2, w - 12, h - 4);
+
+    // Tick marks every 15 degrees
+    for (int deg = 0; deg < 360; deg += 15) {
+        const float delta = wrapDegrees180(static_cast<float>(deg) - headingDeg);
+        if (std::abs(delta) > kHalfFovDeg) {
+            continue;
+        }
+        const int tx = centerX + static_cast<int>(std::round(delta * kPxPerDeg));
+        const bool major = (deg % 45 == 0);
+        const int tickTop = major ? (y + 20) : (y + 26);
+        DrawLine(tx, tickTop, tx, y + 34, major ? Color{180, 225, 255, 220} : Color{100, 140, 180, 170});
+
+        if (major) {
+            const char* label = nullptr;
+            switch (deg) {
+                case 0: label = "N"; break;
+                case 45: label = "NE"; break;
+                case 90: label = "E"; break;
+                case 135: label = "SE"; break;
+                case 180: label = "S"; break;
+                case 225: label = "SW"; break;
+                case 270: label = "W"; break;
+                case 315: label = "NW"; break;
+                default: break;
+            }
+            if (label != nullptr) {
+                const int tw = MeasureText(label, 12);
+                DrawText(label, tx - tw / 2, y + 6, 12, (deg == 0) ? GOLD : Color{185, 225, 255, 230});
+            }
+        }
+    }
+
+    // Cluster hub markers along the compass tape
+    if (distMode == DistributionMode::Clustered) {
+        for (const Vec3& hub : scene.clusterHubs) {
+            const float dx = hub.x - ship.position.x;
+            const float dz = hub.z - ship.position.z;
+            if (dx * dx + dz * dz < 1.0f) {
+                continue;
+            }
+            const float targetHeading = wrapDegrees360(-std::atan2(dx, dz) * RAD2DEG);
+            const float delta = wrapDegrees180(targetHeading - headingDeg);
+            if (std::abs(delta) <= kHalfFovDeg) {
+                const int mx = centerX + static_cast<int>(std::round(delta * kPxPerDeg));
+                DrawPoly({static_cast<float>(mx), static_cast<float>(y + 37)}, 4, 4.5f, 0.0f, GOLD);
+            }
+        }
+    }
+
+    EndScissorMode();
+
+    // Center lubber needle & digital heading pill
+    DrawTriangle(
+        {static_cast<float>(centerX), static_cast<float>(y + 34)},
+        {static_cast<float>(centerX - 5), static_cast<float>(y + 42)},
+        {static_cast<float>(centerX + 5), static_cast<float>(y + 42)},
+        {90, 245, 255, 255});
+
+    const int hdgInt = static_cast<int>(std::round(headingDeg)) % 360;
+    const char* hdgText = TextFormat("HDG %03d", hdgInt);
+    const int hdgW = MeasureText(hdgText, 13);
+    DrawRectangle(centerX - 34, y + h + 4, 68, 18, {10, 16, 30, 215});
+    DrawRectangleLines(centerX - 34, y + h + 4, 68, 18, {75, 115, 170, 190});
+    DrawText(hdgText, centerX - hdgW / 2, y + h + 7, 13, {175, 235, 255, 255});
+
+    if (!chaseCamera) {
+        const char* orbitMsg = "SECTOR ORBIT VIEW [F]";
+        const int mw = MeasureText(orbitMsg, 14);
+        DrawRectangle(centerX - mw / 2 - 10, y + h + 28, mw + 20, 22, {20, 35, 65, 210});
+        DrawRectangleLines(centerX - mw / 2 - 10, y + h + 28, mw + 20, 22, SKYBLUE);
+        DrawText(orbitMsg, centerX - mw / 2, y + h + 32, 14, SKYBLUE);
+    } else if (paused) {
+        const char* pauseMsg = "SIMULATION PAUSED [P]";
+        const int mw = MeasureText(pauseMsg, 14);
+        DrawRectangle(centerX - mw / 2 - 10, y + h + 28, mw + 20, 22, {65, 22, 22, 220});
+        DrawRectangleLines(centerX - mw / 2 - 10, y + h + 28, mw + 20, 22, RED);
+        DrawText(pauseMsg, centerX - mw / 2, y + h + 32, 14, WHITE);
+    }
+}
+
+void drawAttitudeAndReticle(const PlayerShip& ship,
+                            const Camera3D& camera,
+                            const std::vector<Body>& bodies,
+                            const std::vector<uint8_t>& collidingFlags,
+                            int lockedIdx,
+                            float hitMarkerTimer) {
+    const Vector3 fwd = ship.forward();
+    const Vector3 aimWorld = Vector3Add(ship.position, Vector3Scale(fwd, 180.0f));
+    const Vector2 reticle = GetWorldToScreen(aimWorld, camera);
+    const float rx = reticle.x;
+    const float ry = reticle.y;
+
+    // Artificial horizon wings & pitch ladder rotated by -ship.bank
+    const float roll = -ship.bank;
+    const float cr = std::cos(roll);
+    const float sr = std::sin(roll);
+    auto rotPt = [rx, ry, cr, sr](float lx, float ly) -> Vector2 {
+        return {rx + lx * cr - ly * sr, ry + lx * sr + ly * cr};
+    };
+
+    const float pitchOffsetPx = ship.pitch * 90.0f;
+    const Color horizonCol{100, 195, 245, 95};
+    DrawLineEx(rotPt(-88.0f, pitchOffsetPx), rotPt(-46.0f, pitchOffsetPx), 1.5f, horizonCol);
+    DrawLineEx(rotPt(46.0f, pitchOffsetPx), rotPt(88.0f, pitchOffsetPx), 1.5f, horizonCol);
+    DrawLineEx(rotPt(-46.0f, pitchOffsetPx), rotPt(-46.0f, pitchOffsetPx + 6.0f), 1.5f, horizonCol);
+    DrawLineEx(rotPt(46.0f, pitchOffsetPx), rotPt(46.0f, pitchOffsetPx + 6.0f), 1.5f, horizonCol);
+
+    for (int sign : {-1, 1}) {
+        const float py = pitchOffsetPx + static_cast<float>(sign) * 42.0f;
+        DrawLineEx(rotPt(-28.0f, py), rotPt(-14.0f, py), 1.0f, {100, 195, 245, 70});
+        DrawLineEx(rotPt(14.0f, py), rotPt(28.0f, py), 1.0f, {100, 195, 245, 70});
+    }
+
+    // Flight-path / velocity vector marker (shows drift relative to aim)
+    const float speed = Vector3Length(ship.velocity);
+    if (speed > 12.0f) {
+        const Vector3 velDir = Vector3Scale(ship.velocity, 1.0f / speed);
+        const Vector3 camFwd = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+        if (Vector3DotProduct(velDir, camFwd) > 0.1f) {
+            const Vector2 fpm = GetWorldToScreen(Vector3Add(ship.position, Vector3Scale(velDir, 180.0f)), camera);
+            const Color fpmCol{90, 235, 255, 165};
+            DrawCircleLines(static_cast<int>(fpm.x), static_cast<int>(fpm.y), 6.0f, fpmCol);
+            DrawLine(static_cast<int>(fpm.x) - 11, static_cast<int>(fpm.y),
+                     static_cast<int>(fpm.x) - 6, static_cast<int>(fpm.y), fpmCol);
+            DrawLine(static_cast<int>(fpm.x) + 6, static_cast<int>(fpm.y),
+                     static_cast<int>(fpm.x) + 11, static_cast<int>(fpm.y), fpmCol);
+            DrawLine(static_cast<int>(fpm.x), static_cast<int>(fpm.y) - 11,
+                     static_cast<int>(fpm.x), static_cast<int>(fpm.y) - 6, fpmCol);
+        }
+    }
+
+    // Center aiming reticle
+    const Color retCol = (lockedIdx >= 0) ? Color{90, 255, 170, 230} : Color{180, 225, 255, 180};
+    DrawCircleLines(static_cast<int>(rx), static_cast<int>(ry), 15.0f, retCol);
+    DrawLine(static_cast<int>(rx) - 22, static_cast<int>(ry), static_cast<int>(rx) - 9, static_cast<int>(ry), retCol);
+    DrawLine(static_cast<int>(rx) + 9, static_cast<int>(ry), static_cast<int>(rx) + 22, static_cast<int>(ry), retCol);
+    DrawLine(static_cast<int>(rx), static_cast<int>(ry) - 22, static_cast<int>(rx), static_cast<int>(ry) - 9, retCol);
+    DrawLine(static_cast<int>(rx), static_cast<int>(ry) + 9, static_cast<int>(rx), static_cast<int>(ry) + 22, retCol);
+
+    if (hitMarkerTimer > 0.0f) {
+        DrawLine(static_cast<int>(rx) - 11, static_cast<int>(ry) - 11,
+                 static_cast<int>(rx) + 11, static_cast<int>(ry) + 11, GOLD);
+        DrawLine(static_cast<int>(rx) - 11, static_cast<int>(ry) + 11,
+                 static_cast<int>(rx) + 11, static_cast<int>(ry) - 11, GOLD);
+    }
+
+    // Projected target-lock diamond & telemetry tag
+    if (lockedIdx >= 0 && static_cast<std::size_t>(lockedIdx) < bodies.size()) {
+        const Body& target = bodies[static_cast<std::size_t>(lockedIdx)];
+        const Vector3 tWorld = toRayVec(target.position);
+        const Vector3 camFwd = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+        if (Vector3DotProduct(Vector3Subtract(tWorld, camera.position), camFwd) > 0.0f) {
+            const Vector2 tScreen = GetWorldToScreen(tWorld, camera);
+            const int tx = static_cast<int>(tScreen.x);
+            const int ty = static_cast<int>(tScreen.y);
+            const int b = 18;
+            const int arm = 7;
+            const Color lockCol{90, 255, 170, 235};
+
+            DrawLine(tx - b, ty - b, tx - b + arm, ty - b, lockCol);
+            DrawLine(tx - b, ty - b, tx - b, ty - b + arm, lockCol);
+            DrawLine(tx + b, ty - b, tx + b - arm, ty - b, lockCol);
+            DrawLine(tx + b, ty - b, tx + b, ty - b + arm, lockCol);
+            DrawLine(tx - b, ty + b, tx - b + arm, ty + b, lockCol);
+            DrawLine(tx - b, ty + b, tx - b, ty + b - arm, lockCol);
+            DrawLine(tx + b, ty + b, tx + b - arm, ty + b, lockCol);
+            DrawLine(tx + b, ty + b, tx + b, ty + b - arm, lockCol);
+
+            const float dist = Vector3Distance(ship.position, tWorld);
+            const bool isColliding = static_cast<std::size_t>(lockedIdx) < collidingFlags.size() &&
+                                     collidingFlags[static_cast<std::size_t>(lockedIdx)] != 0;
+            DrawText(TextFormat("LOCK %.0fu  R%.1f%s", dist, target.radius, isColliding ? " [COL]" : ""),
+                     tx + b + 6, ty - 7, 13, isColliding ? ORANGE : lockCol);
+        }
+    }
+}
+
+void drawShipTelemetryPanel(const PlayerShip& ship,
+                            const AABB& worldBounds,
+                            float nearestHazardDist,
+                            bool boosting,
+                            int screenH) {
+    const int w = 296;
+    const int h = 136;
+    const int x = 16;
+    const int y = screenH - h - 16;
+
+    const bool proximityAlert = nearestHazardDist < 28.0f;
+    const Color accent = (ship.impactTimer > 0.0f) ? RED : (proximityAlert ? ORANGE : SKYBLUE);
+    drawHudFrame(x, y, w, h, accent);
+
+    DrawRectangle(x + 2, y + 2, w - 4, 24, {16, 26, 46, 220});
+    DrawText("SHIP TELEMETRY", x + 12, y + 6, 14, {160, 210, 255, 255});
+    if (boosting) {
+        DrawRectangle(x + w - 68, y + 5, 58, 18, {255, 145, 40, 215});
+        DrawText("BOOST", x + w - 61, y + 8, 12, {10, 14, 26, 255});
+    }
+
+    // Speed readout + thrust gauge
+    const float speed = Vector3Length(ship.velocity);
+    const Color spdCol = boosting ? ORANGE : Color{110, 235, 255, 255};
+    DrawText(TextFormat("SPD  %3.0f u/s", speed), x + 12, y + 34, 18, spdCol);
+    drawProgressBar(x + 148, y + 38, w - 160, 10, speed / 210.0f, spdCol, {20, 30, 48, 220});
+
+    // Hull hits & proximity status
+    const Color hullCol = (ship.impactTimer > 0.0f) ? RED : (proximityAlert ? GOLD : GREEN);
+    DrawText(TextFormat("Hull Hits: %d", ship.hullHits), x + 12, y + 62, 16,
+             (ship.impactTimer > 0.0f) ? RED : RAYWHITE);
+    if (nearestHazardDist < 999.0f) {
+        DrawText(TextFormat("Nearest: %.1fu", nearestHazardDist), x + 150, y + 63, 15, hullCol);
+    } else {
+        DrawText("Nearest: CLEAR", x + 150, y + 63, 15, Color{130, 200, 165, 255});
+    }
+
+    // Position & attitude
+    const int pitchDeg = static_cast<int>(std::round(ship.pitch * RAD2DEG));
+    DrawText(TextFormat("POS  %+.0f, %+.0f, %+.0f", ship.position.x, ship.position.y, ship.position.z),
+             x + 12, y + 88, 14, LIGHTGRAY);
+
+    const float edgeMargin = 85.0f;
+    const bool nearWall =
+        ship.position.x < worldBounds.min.x + edgeMargin || ship.position.x > worldBounds.max.x - edgeMargin ||
+        ship.position.y < worldBounds.min.y + edgeMargin || ship.position.y > worldBounds.max.y - edgeMargin ||
+        ship.position.z < worldBounds.min.z + edgeMargin || ship.position.z > worldBounds.max.z - edgeMargin;
+
+    if (nearWall) {
+        DrawText("SECTOR BOUNDARY", x + 12, y + 110, 14, ORANGE);
+    } else {
+        DrawText(TextFormat("Pitch: %+d deg   |   Radar Range: 90u", pitchDeg),
+                 x + 12, y + 110, 14, {140, 170, 205, 255});
+    }
+}
+
+void drawProximityRadar(const PlayerShip& ship,
+                        const SimulationScene& scene,
+                        DistributionMode distMode,
+                        const std::vector<uint32_t>& shipNearby,
+                        const std::vector<uint8_t>& collidingFlags,
+                        int lockedIdx,
+                        int screenW,
+                        int screenH) {
+    const int boxW = 204;
+    const int boxH = 212;
+    const int x = screenW - boxW - 16;
+    const int y = screenH - boxH - 16;
+    const int cx = x + boxW / 2;
+    const int cy = y + 106;
+    const float scopeRadius = 76.0f;
+    constexpr float kRadarRange = 90.0f;
+
+    drawHudFrame(x, y, boxW, boxH, {90, 225, 255, 220});
+    DrawText("SPATIAL RADAR", x + 12, y + 7, 14, {160, 210, 255, 255});
+    const char* contactStr = TextFormat("%zu", shipNearby.size());
+    const int contactW = MeasureText(contactStr, 14);
+    DrawText(contactStr, x + boxW - 12 - contactW, y + 7, 14, {110, 240, 255, 255});
+
+    // Radar scope rings & crosshairs
+    DrawCircle(cx, cy, scopeRadius, {10, 20, 36, 225});
+    DrawCircleLines(cx, cy, scopeRadius, {70, 130, 190, 180});
+    DrawCircleLines(cx, cy, scopeRadius * 0.66f, {50, 95, 140, 130});
+    DrawCircleLines(cx, cy, scopeRadius * 0.33f, {50, 95, 140, 130});
+    DrawLine(cx - static_cast<int>(scopeRadius), cy, cx + static_cast<int>(scopeRadius), cy, {45, 85, 125, 110});
+    DrawLine(cx, cy - static_cast<int>(scopeRadius), cx, cy + static_cast<int>(scopeRadius), {45, 85, 125, 110});
+
+    // Forward field-of-view cone lines
+    DrawLine(cx, cy, cx - 34, cy - 68, {85, 185, 235, 90});
+    DrawLine(cx, cy, cx + 34, cy - 68, {85, 185, 235, 90});
+
+    // World XZ forward & screen-right basis for ship-relative orientation
+    const float sy = std::sin(ship.yaw);
+    const float cyaw = std::cos(ship.yaw);
+    const float fwdX = sy;
+    const float fwdZ = cyaw;
+    const float rightX = -cyaw;
+    const float rightZ = sy;
+
+    // Plot cluster hub bearings on radar rim
+    if (distMode == DistributionMode::Clustered) {
+        for (const Vec3& hub : scene.clusterHubs) {
+            const float dx = hub.x - ship.position.x;
+            const float dz = hub.z - ship.position.z;
+            const float localRight = dx * rightX + dz * rightZ;
+            const float localFwd = dx * fwdX + dz * fwdZ;
+            const float len = std::sqrt(localRight * localRight + localFwd * localFwd);
+            if (len > 1e-3f) {
+                const float rPlot = std::min(scopeRadius - 3.0f, (len / kRadarRange) * scopeRadius);
+                const float bx = static_cast<float>(cx) + (localRight / len) * rPlot;
+                const float by = static_cast<float>(cy) - (localFwd / len) * rPlot;
+                DrawPoly({bx, by}, 4, 3.5f, 0.0f, GOLD);
+            }
+        }
+    }
+
+    // Plot nearby asteroids queried from active spatial index (stepped if crowded to keep HUD fast)
+    constexpr std::size_t kMaxBlips = 240;
+    const std::size_t step = std::max<std::size_t>(1, shipNearby.size() / kMaxBlips);
+    const float scale = scopeRadius / kRadarRange;
+
+    for (std::size_t i = 0; i < shipNearby.size(); i += step) {
+        const uint32_t idx = shipNearby[i];
+        const Body& b = scene.bodies[idx];
+        const float dx = b.position.x - ship.position.x;
+        const float dy = b.position.y - ship.position.y;
+        const float dz = b.position.z - ship.position.z;
+
+        const float localRight = dx * rightX + dz * rightZ;
+        const float localFwd = dx * fwdX + dz * fwdZ;
+        float px = localRight * scale;
+        float py = -localFwd * scale;
+
+        const float rSq = px * px + py * py;
+        const float maxR = scopeRadius - 2.0f;
+        if (rSq > maxR * maxR) {
+            const float inv = maxR / std::sqrt(rSq);
+            px *= inv;
+            py *= inv;
+        }
+
+        const int bx = cx + static_cast<int>(std::round(px));
+        const int by = cy + static_cast<int>(std::round(py));
+
+        const bool isLocked = (static_cast<int>(idx) == lockedIdx);
+        const bool isColliding = idx < collidingFlags.size() && collidingFlags[idx] != 0;
+        const float distSq3D = dx * dx + dy * dy + dz * dz;
+
+        Color blipCol = {120, 210, 255, 210};
+        if (isLocked) {
+            blipCol = {90, 255, 170, 255};
+        } else if (distSq3D < 28.0f * 28.0f || isColliding) {
+            blipCol = {255, 95, 70, 240};
+        }
+
+        DrawRectangle(bx - 1, by - 1, isLocked ? 4 : 3, isLocked ? 4 : 3, blipCol);
+    }
+
+    // Center ship triangle
+    DrawTriangle(
+        {static_cast<float>(cx), static_cast<float>(cy - 5)},
+        {static_cast<float>(cx - 4), static_cast<float>(cy + 4)},
+        {static_cast<float>(cx + 4), static_cast<float>(cy + 4)},
+        WHITE);
+
+    DrawText("90u SCOPE  |  FWD UP", x + 22, y + boxH - 20, 12, {135, 165, 200, 255});
+}
+
+void drawControlsBar(int screenW, int screenH) {
+    const char* text = "W/S Thrust | A/D Turn | Up/Down Pitch | Q/E Elev | Shift Boost | Space/Click Fire | C HUD | R Reset";
+    const int textW = MeasureText(text, 14);
+    const int padX = 16;
+    const int barW = textW + padX * 2;
+    const int barH = 28;
+    const int x = screenW / 2 - barW / 2;
+    const int y = screenH - barH - 16;
+
+    // Only draw centered bar if it won't collide with the bottom-left and bottom-right panels
+    if (x > 322 && (x + barW) < (screenW - 230)) {
+        drawHudFrame(x, y, barW, barH, {75, 125, 185, 200}, 190);
+        DrawText(text, x + padX, y + 7, 14, LIGHTGRAY);
+    } else if (screenW > 640) {
+        const char* compact = "WASD/Arrows Fly | Shift Boost | Space/Click Fire | TAB Solver | C HUD";
+        const int cw = MeasureText(compact, 13);
+        const int cx = screenW / 2 - (cw + 20) / 2;
+        if (cx > 320 && (cx + cw + 20) < (screenW - 228)) {
+            drawHudFrame(cx, y, cw + 20, barH, {75, 125, 185, 200}, 190);
+            DrawText(compact, cx + 10, y + 7, 13, LIGHTGRAY);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -457,6 +1015,7 @@ int main() {
     bool showWireframes = true;
     bool highlightCollisions = true;
     bool paused = false;
+    bool compactHud = false;
     float orbitAngle = 0.0f;
 
     std::mt19937 fxRng(777);
@@ -541,6 +1100,9 @@ int main() {
         }
         if (IsKeyPressed(KEY_P)) {
             paused = !paused;
+        }
+        if (IsKeyPressed(KEY_C)) {
+            compactHud = !compactHud;
         }
         if (IsKeyPressed(KEY_R)) {
             scene = generateScene(simCfg, distMode);
@@ -703,12 +1265,17 @@ int main() {
         queryActiveRegion(solver, radarBox, octree, grid32, grid64, scene.bodies, shipNearby);
 
         bool hitThisFrame = false;
+        float nearestHazardDist = 999.0f;
         for (uint32_t idx : shipNearby) {
             const Body& b = scene.bodies[idx];
             const float rSum = ship.radius + b.radius;
             const Vec3 diff = shipPos - b.position;
             const float dSq = diff.lengthSq();
-            if (dSq <= rSum * rSum && dSq > 1e-6f) {
+            const float surfaceDist = std::max(0.0f, std::sqrt(dSq) - rSum);
+            if (surfaceDist < nearestHazardDist) {
+                nearestHazardDist = surfaceDist;
+            }
+            if (dSq <= rSum * rSum && dSq > 1e-6f && !hitThisFrame) {
                 const float d = std::sqrt(dSq);
                 const Vec3 n = diff / d;
                 ship.position = {
@@ -718,7 +1285,6 @@ int main() {
                 };
                 ship.velocity = {n.x * 65.0f, n.y * 65.0f, n.z * 65.0f};
                 hitThisFrame = true;
-                break;
             }
         }
         if (hitThisFrame && ship.impactTimer <= 0.0f) {
@@ -843,85 +1409,41 @@ int main() {
 
         EndMode3D();
 
-        // Aiming reticle in chase view
-        if (chaseCamera) {
-            const Vector3 aimWorld = Vector3Add(ship.position, Vector3Scale(ship.forward(), 180.0f));
-            const Vector2 reticle = GetWorldToScreen(aimWorld, camera);
-            const Color retCol = (lockedIdx >= 0) ? Color{90, 255, 170, 220} : Color{180, 220, 255, 165};
-            DrawCircleLines(static_cast<int>(reticle.x), static_cast<int>(reticle.y), 14.0f, retCol);
-            DrawLine(static_cast<int>(reticle.x) - 20, static_cast<int>(reticle.y),
-                     static_cast<int>(reticle.x) - 8, static_cast<int>(reticle.y), retCol);
-            DrawLine(static_cast<int>(reticle.x) + 8, static_cast<int>(reticle.y),
-                     static_cast<int>(reticle.x) + 20, static_cast<int>(reticle.y), retCol);
-            DrawLine(static_cast<int>(reticle.x), static_cast<int>(reticle.y) - 20,
-                     static_cast<int>(reticle.x), static_cast<int>(reticle.y) - 8, retCol);
-            DrawLine(static_cast<int>(reticle.x), static_cast<int>(reticle.y) + 8,
-                     static_cast<int>(reticle.x), static_cast<int>(reticle.y) + 20, retCol);
+        const int w = GetScreenWidth();
+        const int h = GetScreenHeight();
+        const bool boosting = chaseCamera && shiftHeld && IsKeyDown(KEY_W);
 
-            if (hitMarkerTimer > 0.0f) {
-                DrawLine(static_cast<int>(reticle.x) - 10, static_cast<int>(reticle.y) - 10,
-                         static_cast<int>(reticle.x) + 10, static_cast<int>(reticle.y) + 10, GOLD);
-                DrawLine(static_cast<int>(reticle.x) - 10, static_cast<int>(reticle.y) + 10,
-                         static_cast<int>(reticle.x) + 10, static_cast<int>(reticle.y) - 10, GOLD);
-            }
+        // Tactical 2D Cockpit HUD
+        if (chaseCamera) {
+            drawAttitudeAndReticle(ship, camera, scene.bodies, collidingFlags, lockedIdx, hitMarkerTimer);
         }
 
-        // HUD Panel (Left: Solver & Performance)
-        DrawRectangle(14, 14, 480, 232, {10, 14, 26, 210});
-        DrawRectangleLines(14, 14, 480, 232, {75, 110, 165, 220});
+        drawCompassTape(ship, scene, distMode, w, chaseCamera, paused);
+        drawCombatPanel(w, score, destroyedCount, combo, comboTimer, ship.fireCooldown, bolts.size());
+        drawProximityRadar(ship, scene, distMode, shipNearby, collidingFlags, lockedIdx, w, h);
 
-        const Color sCol = solverColor(solver);
-        DrawText(TextFormat("Solver [TAB]: %s", solverName(solver)), 26, 24, 19, sCol);
-        DrawText(TextFormat("FPS: %d  (Frame: %.2f ms)", GetFPS(), GetFrameTime() * 1000.0f),
-                 26, 52, 20, (GetFPS() >= 55) ? GREEN : ((GetFPS() >= 30) ? GOLD : RED));
-
-        DrawText(TextFormat("Mode [M]: %s   |   Asteroids [+/-]: %zu",
-                            (distMode == DistributionMode::Clustered ? "Clustered (Orbit)" : "Uniform Scatter"),
-                            simCfg.bodyCount),
-                 26, 82, 16, RAYWHITE);
-
-        DrawText(TextFormat("Broad-Phase: Build %.2f ms | Query %.2f ms | Total %.2f ms",
-                            buildMs, queryMs, buildMs + queryMs),
-                 26, 108, 16, SKYBLUE);
-
-        DrawText(TextFormat("Memory: %.1f KB  |  Units: %zu  |  Active: %zu",
-                            static_cast<double>(stats.memoryBytes) / 1024.0,
-                            stats.structureUnits,
-                            stats.activeUnits),
-                 26, 134, 16, LIGHTGRAY);
-
-        DrawText(TextFormat("Candidate Checks: %zu  |  Colliding Pairs: %zu",
-                            stats.candidateChecks, pairs.size()),
-                 26, 160, 16, ORANGE);
-
-        DrawText(TextFormat("Camera [F]: %s  |  Radar Nearby: %zu  |  Hull Hits: %d",
-                            chaseCamera ? "Chase Ship" : "Sector Orbit",
-                            shipNearby.size(), ship.hullHits),
-                 26, 186, 16, (ship.impactTimer > 0.0f) ? RED : Color{170, 220, 255, 255});
-
-        DrawText(TextFormat("Wireframe [V]: %s  |  Highlights [H]: %s  |  Pause [P]",
-                            showWireframes ? "ON" : "OFF",
-                            highlightCollisions ? "ON" : "OFF"),
-                 26, 212, 15, GRAY);
-
-        // HUD Panel (Top-Right: Blaster Scoreboard)
-        const int w = GetScreenWidth();
-        DrawRectangle(w - 270, 14, 256, 112, {10, 14, 26, 210});
-        DrawRectangleLines(w - 270, 14, 256, 112, {75, 110, 165, 220});
-        DrawText(TextFormat("SCORE: %d", score), w - 254, 24, 22, GOLD);
-        DrawText(TextFormat("Blasted: %d   |   Combo: x%d", destroyedCount, combo),
-                 w - 254, 58, 17, Color{120, 245, 255, 255});
-        DrawText(TextFormat("Active Bolts: %zu", bolts.size()),
-                 w - 254, 88, 16, LIGHTGRAY);
-
-        // Controls footer
-        const int h = GetScreenHeight();
-        DrawRectangle(14, h - 40, 960, 28, {10, 14, 26, 195});
-        DrawText("Flight: W/S Thrust | A/D Turn | Up/Down Pitch | Q/E Up/Down | Shift Boost | Space/Click: Fire Blaster | R Reset",
-                 24, h - 33, 15, LIGHTGRAY);
+        if (!compactHud) {
+            drawSolverPanel(solver, distMode, simCfg.bodyCount, buildMs, queryMs, stats, pairs.size(),
+                            chaseCamera, showWireframes, highlightCollisions, paused);
+            drawShipTelemetryPanel(ship, simCfg.worldBounds, nearestHazardDist, boosting, h);
+            drawControlsBar(w, h);
+        } else {
+            drawHudFrame(16, 16, 210, 32, solverColor(solver), 185);
+            DrawText(TextFormat("FPS %d  |  [C] Full HUD", GetFPS()), 26, 24, 15, LIGHTGRAY);
+        }
 
         if (ship.impactTimer > 0.0f) {
-            DrawText("HULL IMPACT!", w / 2 - 95, 28, 28, RED);
+            const float alphaFrac = std::clamp(ship.impactTimer / 0.35f, 0.0f, 1.0f);
+            const unsigned char edgeAlpha = static_cast<unsigned char>(175.0f * alphaFrac);
+            DrawRectangleLinesEx({0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)},
+                                 6.0f, {255, 55, 55, edgeAlpha});
+
+            const char* impactMsg = "! HULL IMPACT !";
+            const int iw = MeasureText(impactMsg, 22);
+            const int iy = chaseCamera ? 92 : 114;
+            DrawRectangle(w / 2 - iw / 2 - 16, iy - 6, iw + 32, 34, {90, 14, 18, 220});
+            DrawRectangleLines(w / 2 - iw / 2 - 16, iy - 6, iw + 32, 34, RED);
+            DrawText(impactMsg, w / 2 - iw / 2, iy, 22, RED);
         }
 
         EndDrawing();
