@@ -163,6 +163,47 @@ void UniformGrid3D::detectCollisions(const std::vector<Body>& bodies,
     }
 }
 
+void UniformGrid3D::queryAABB(const AABB& region,
+                              const std::vector<Body>& bodies,
+                              std::vector<uint32_t>& outBodyIndices) const {
+    outBodyIndices.clear();
+    if (bodies.empty()) {
+        return;
+    }
+
+    std::vector<uint8_t> visited(bodies.size(), 0);
+    if (worldBounds_.intersects(region)) {
+        const Vec3 minClamped = clampPoint(region.min, worldBounds_);
+        const Vec3 maxClamped = clampPoint(region.max, worldBounds_);
+
+        std::size_t minX, minY, minZ;
+        std::size_t maxX, maxY, maxZ;
+        pointToCell(minClamped, minX, minY, minZ);
+        pointToCell(maxClamped, maxX, maxY, maxZ);
+
+        for (std::size_t iz = minZ; iz <= maxZ; ++iz) {
+            for (std::size_t iy = minY; iy <= maxY; ++iy) {
+                for (std::size_t ix = minX; ix <= maxX; ++ix) {
+                    const auto& cell = cells_[cellIndex(ix, iy, iz)];
+                    for (uint32_t idx : cell) {
+                        if (!visited[idx] && bodies[idx].bounds().intersects(region)) {
+                            visited[idx] = 1;
+                            outBodyIndices.push_back(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t idx : overflowIndices_) {
+        if (!visited[idx] && bodies[idx].bounds().intersects(region)) {
+            visited[idx] = 1;
+            outBodyIndices.push_back(idx);
+        }
+    }
+}
+
 BroadPhaseStats UniformGrid3D::computeStats(std::size_t candidateChecks) const {
     BroadPhaseStats stats;
     stats.structureUnits = cells_.size();

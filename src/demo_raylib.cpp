@@ -101,8 +101,10 @@ struct PlayerShip {
     Vector3 velocity{0.0f, 0.0f, 0.0f};
     float yaw = 0.0f;    // radians, 0 points toward +Z
     float pitch = 0.0f;  // radians
+    float bank = 0.0f;   // visual wing roll
     float radius = 7.5f;
     float impactTimer = 0.0f;
+    float fireCooldown = 0.0f;
     int hullHits = 0;
 
     Vector3 forward() const {
@@ -119,6 +121,136 @@ struct PlayerShip {
     }
 };
 
+struct BlasterBolt {
+    Vec3 prevPos;
+    Vec3 pos;
+    Vec3 vel;
+    float life = 0.0f;
+    float radius = 2.2f;
+};
+
+struct SparkParticle {
+    Vector3 pos;
+    Vector3 vel;
+    float life = 0.0f;
+    float maxLife = 0.5f;
+    Color color{255, 180, 60, 255};
+};
+
+Vec3 toVec3(Vector3 v) { return {v.x, v.y, v.z}; }
+Vector3 toRayVec(const Vec3& v) { return {v.x, v.y, v.z}; }
+
+bool segmentHitsSphere(const Vec3& a, const Vec3& b, const Vec3& center, float radius) {
+    const Vec3 ab = b - a;
+    const float abLenSq = ab.lengthSq();
+    float t = 0.0f;
+    if (abLenSq > 1e-6f) {
+        t = std::clamp(Vec3::dot(center - a, ab) / abLenSq, 0.0f, 1.0f);
+    }
+    const Vec3 closest = a + ab * t;
+    return Vec3::distanceSq(closest, center) <= radius * radius;
+}
+
+void queryActiveRegion(SolverKind solver,
+                       const AABB& region,
+                       const Octree& octree,
+                       const UniformGrid3D& grid32,
+                       const UniformGrid3D& grid64,
+                       const std::vector<Body>& bodies,
+                       std::vector<uint32_t>& outIndices) {
+    if (solver == SolverKind::OctreeMode) {
+        octree.queryAABB(region, bodies, outIndices);
+    } else if (solver == SolverKind::Grid32Mode) {
+        grid32.queryAABB(region, bodies, outIndices);
+    } else if (solver == SolverKind::Grid64Mode) {
+        grid64.queryAABB(region, bodies, outIndices);
+    } else {
+        outIndices.clear();
+        for (uint32_t i = 0; i < static_cast<uint32_t>(bodies.size()); ++i) {
+            if (bodies[i].bounds().intersects(region)) {
+                outIndices.push_back(i);
+            }
+        }
+    }
+}
+
+void spawnExplosionSparks(std::vector<SparkParticle>& sparks,
+                          const Vec3& origin,
+                          std::mt19937& rng,
+                          int count) {
+    std::uniform_real_distribution<float> dirDist(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> speedDist(35.0f, 130.0f);
+    std::uniform_real_distribution<float> lifeDist(0.25f, 0.65f);
+    static const Color kPalette[3] = {
+        {255, 220, 90, 255},
+        {255, 130, 50, 255},
+        {120, 235, 255, 255},
+    };
+
+    for (int i = 0; i < count; ++i) {
+        Vec3 dir{dirDist(rng), dirDist(rng), dirDist(rng)};
+        const float len = dir.length();
+        if (len > 1e-4f) {
+            dir = dir / len;
+        } else {
+            dir = {0.0f, 1.0f, 0.0f};
+        }
+        const float maxLife = lifeDist(rng);
+        sparks.push_back({
+            toRayVec(origin),
+            toRayVec(dir * speedDist(rng)),
+            maxLife,
+            maxLife,
+            kPalette[i % 3],
+        });
+    }
+}
+
+void respawnAsteroid(Body& b,
+                     std::size_t idx,
+                     const SimulationScene& scene,
+                     const SimulationConfig& cfg,
+                     DistributionMode mode,
+                     std::mt19937& rng) {
+    const Vec3 minB = cfg.worldBounds.min;
+    const Vec3 maxB = cfg.worldBounds.max;
+
+    if (mode == DistributionMode::Uniform || scene.clusterHubs.empty()) {
+        std::uniform_real_distribution<float> dx(minB.x + b.radius, maxB.x - b.radius);
+        std::uniform_real_distribution<float> dy(minB.y + b.radius, maxB.y - b.radius);
+        std::uniform_real_distribution<float> dz(minB.z + b.radius, maxB.z - b.radius);
+        std::uniform_real_distribution<float> dv(-cfg.maxSpeed, cfg.maxSpeed);
+        b.position = {dx(rng), dy(rng), dz(rng)};
+        b.velocity = {dv(rng), dv(rng), dv(rng)};
+        return;
+    }
+
+    const Vec3& hub = scene.clusterHubs[idx % scene.clusterHubs.size()];
+    std::normal_distribution<float> offsetDist(0.0f, cfg.clusterStdDev * 1.15f);
+    Vec3 offset{offsetDist(rng), offsetDist(rng), offsetDist(rng)};
+    float len = offset.length();
+    if (len < cfg.clusterStdDev) {
+        offset = (len > 1e-4f) ? (offset * (cfg.clusterStdDev / len)) : Vec3{cfg.clusterStdDev, 0.0f, 0.0f};
+        len = offset.length();
+    }
+
+    b.position = {
+        std::clamp(hub.x + offset.x, minB.x + b.radius, maxB.x - b.radius),
+        std::clamp(hub.y + offset.y, minB.y + b.radius, maxB.y - b.radius),
+        std::clamp(hub.z + offset.z, minB.z + b.radius, maxB.z - b.radius),
+    };
+
+    const Vec3 axis = (std::abs(offset.y) < 0.9f * len) ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f};
+    Vec3 tangent{
+        offset.y * axis.z - offset.z * axis.y,
+        offset.z * axis.x - offset.x * axis.z,
+        offset.x * axis.y - offset.y * axis.x,
+    };
+    const float tLen = tangent.length();
+    tangent = (tLen > 1e-4f) ? (tangent / tLen) : Vec3{0.0f, 0.0f, 1.0f};
+    b.velocity = tangent * (std::sqrt(cfg.clusterOrbitStiffness) * len);
+}
+
 void resetShip(PlayerShip& ship, const SimulationScene& scene) {
     if (!scene.clusterHubs.empty()) {
         const Vec3& h = scene.clusterHubs[0];
@@ -129,19 +261,26 @@ void resetShip(PlayerShip& ship, const SimulationScene& scene) {
     ship.velocity = {0.0f, 0.0f, 0.0f};
     ship.yaw = 0.0f;
     ship.pitch = -0.08f;
+    ship.bank = 0.0f;
     ship.impactTimer = 0.0f;
+    ship.fireCooldown = 0.0f;
 }
 
 void updateShip(PlayerShip& ship, const AABB& worldBounds, float dt) {
     const float turnRate = 1.85f;
     const float pitchRate = 1.45f;
 
+    float turnInput = 0.0f;
     if (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) {
         ship.yaw += turnRate * dt;
+        turnInput -= 1.0f;
     }
     if (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) {
         ship.yaw -= turnRate * dt;
+        turnInput += 1.0f;
     }
+    ship.bank += (turnInput * 0.45f - ship.bank) * std::min(1.0f, 8.0f * dt);
+
     if (IsKeyDown(KEY_UP)) {
         ship.pitch = std::clamp(ship.pitch + pitchRate * dt, -1.1f, 1.1f);
     }
@@ -165,7 +304,6 @@ void updateShip(PlayerShip& ship, const AABB& worldBounds, float dt) {
         ship.velocity.y -= thrust * 0.65f * dt;
     }
 
-    // Space drag for crisp arcade handling
     const float damping = std::exp(-1.8f * dt);
     ship.velocity = Vector3Scale(ship.velocity, damping);
     ship.position = Vector3Add(ship.position, Vector3Scale(ship.velocity, dt));
@@ -178,11 +316,19 @@ void updateShip(PlayerShip& ship, const AABB& worldBounds, float dt) {
     if (ship.impactTimer > 0.0f) {
         ship.impactTimer = std::max(0.0f, ship.impactTimer - dt);
     }
+    if (ship.fireCooldown > 0.0f) {
+        ship.fireCooldown = std::max(0.0f, ship.fireCooldown - dt);
+    }
 }
 
 void drawShipModel(const PlayerShip& ship) {
     const Vector3 fwd = ship.forward();
-    const Vector3 right = Vector3Normalize(ship.right());
+    const Vector3 baseRight = Vector3Normalize(ship.right());
+    const Vector3 baseUp = Vector3Normalize(Vector3CrossProduct(baseRight, fwd));
+
+    const float cb = std::cos(ship.bank);
+    const float sb = std::sin(ship.bank);
+    const Vector3 right = Vector3Add(Vector3Scale(baseRight, cb), Vector3Scale(baseUp, sb));
     const Vector3 up = Vector3Normalize(Vector3CrossProduct(right, fwd));
 
     const Vector3 nose = Vector3Add(ship.position, Vector3Scale(fwd, 12.0f));
@@ -247,7 +393,6 @@ void drawGridOverlay(const AABB& world, std::size_t resolution, const std::vecto
     const float r = static_cast<float>(resolution);
     const Vec3 cell{size.x / r, size.y / r, size.z / r};
 
-    // Draw occupied cells sampled from bodies so rendering stays responsive.
     const std::size_t maxDraw = 1200;
     const std::size_t step = std::max<std::size_t>(1, bodies.size() / maxDraw);
     const Color cellColor{255, 195, 70, 115};
@@ -271,7 +416,6 @@ void drawGridOverlay(const AABB& world, std::size_t resolution, const std::vecto
 }
 
 Matrix bodyToTransform(const Body& b) {
-    // Fast scale + translation matrix (diagonal scale + column-3 translation)
     Matrix m = MatrixIdentity();
     m.m0 = b.radius;
     m.m5 = b.radius;
@@ -315,6 +459,16 @@ int main() {
     bool paused = false;
     float orbitAngle = 0.0f;
 
+    std::mt19937 fxRng(777);
+    std::vector<BlasterBolt> bolts;
+    std::vector<SparkParticle> sparks;
+    std::vector<uint32_t> boltCandidates;
+    int score = 0;
+    int destroyedCount = 0;
+    int combo = 1;
+    float comboTimer = 0.0f;
+    float hitMarkerTimer = 0.0f;
+
     // Background starfield
     std::vector<Vector3> stars;
     {
@@ -350,6 +504,7 @@ int main() {
     std::vector<uint8_t> collidingFlags;
     std::vector<CollisionPair> pairs;
     std::vector<uint32_t> shipNearby;
+    std::vector<uint32_t> aimCandidates;
 
     Camera3D camera{};
     camera.up = {0.0f, 1.0f, 0.0f};
@@ -371,6 +526,8 @@ int main() {
             distMode = (distMode == DistributionMode::Clustered) ? DistributionMode::Uniform
                                                                  : DistributionMode::Clustered;
             scene = generateScene(simCfg, distMode);
+            bolts.clear();
+            sparks.clear();
             resetShip(ship, scene);
         }
         if (IsKeyPressed(KEY_V)) {
@@ -387,8 +544,14 @@ int main() {
         }
         if (IsKeyPressed(KEY_R)) {
             scene = generateScene(simCfg, distMode);
+            bolts.clear();
+            sparks.clear();
             resetShip(ship, scene);
             ship.hullHits = 0;
+            score = 0;
+            destroyedCount = 0;
+            combo = 1;
+            comboTimer = 0.0f;
         }
 
         const bool shiftHeld = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
@@ -409,6 +572,33 @@ int main() {
             stepSimulation(scene, simCfg, dt);
         }
         updateShip(ship, simCfg.worldBounds, dt);
+
+        if (comboTimer > 0.0f) {
+            comboTimer -= dt;
+            if (comboTimer <= 0.0f) {
+                combo = 1;
+            }
+        }
+        if (hitMarkerTimer > 0.0f) {
+            hitMarkerTimer = std::max(0.0f, hitMarkerTimer - dt);
+        }
+
+        // Fire twin wing-tip plasma bolts (Space or Left Mouse Button)
+        if ((IsKeyDown(KEY_SPACE) || IsMouseButtonDown(MOUSE_BUTTON_LEFT)) &&
+            ship.fireCooldown <= 0.0f && chaseCamera) {
+            const Vector3 fwd = ship.forward();
+            const Vector3 right = Vector3Normalize(ship.right());
+            const Vector3 aimPoint = Vector3Add(ship.position, Vector3Scale(fwd, 240.0f));
+            const Vector3 shipTail = Vector3Add(ship.position, Vector3Scale(fwd, -3.0f));
+
+            for (int side : {-1, 1}) {
+                const Vector3 muzzle = Vector3Add(shipTail, Vector3Scale(right, static_cast<float>(side) * 7.5f));
+                const Vector3 dir = Vector3Normalize(Vector3Subtract(aimPoint, muzzle));
+                const Vector3 boltVel = Vector3Add(Vector3Scale(dir, 560.0f), ship.velocity);
+                bolts.push_back({toVec3(muzzle), toVec3(muzzle), toVec3(boltVel), 1.8f, 2.2f});
+            }
+            ship.fireCooldown = 0.11f;
+        }
 
         // Broad-phase benchmarked live per frame
         using Clock = std::chrono::steady_clock;
@@ -436,20 +626,81 @@ int main() {
         buildMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         queryMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
 
-        // Ship proximity & hull collision check
-        const Vec3 shipPos{ship.position.x, ship.position.y, ship.position.z};
-        const Vec3 radarExt{90.0f, 90.0f, 90.0f};
-        const AABB radarBox{shipPos - radarExt, shipPos + radarExt};
-        if (solver == SolverKind::OctreeMode) {
-            octree.queryAABB(radarBox, scene.bodies, shipNearby);
-        } else {
-            shipNearby.clear();
-            for (uint32_t i = 0; i < static_cast<uint32_t>(scene.bodies.size()); ++i) {
-                if (scene.bodies[i].bounds().intersects(radarBox)) {
-                    shipNearby.push_back(i);
+        // Advance blaster bolts and resolve swept hits via active spatial query
+        for (std::size_t i = 0; i < bolts.size();) {
+            BlasterBolt& bolt = bolts[i];
+            bolt.prevPos = bolt.pos;
+            bolt.pos += bolt.vel * dt;
+            bolt.life -= dt;
+
+            if (bolt.life <= 0.0f || !simCfg.worldBounds.containsPoint(bolt.pos)) {
+                bolts[i] = bolts.back();
+                bolts.pop_back();
+                continue;
+            }
+
+            const Vec3 pad{bolt.radius + 3.5f, bolt.radius + 3.5f, bolt.radius + 3.5f};
+            const AABB sweptBox{
+                Vec3{std::min(bolt.prevPos.x, bolt.pos.x),
+                     std::min(bolt.prevPos.y, bolt.pos.y),
+                     std::min(bolt.prevPos.z, bolt.pos.z)} -
+                    pad,
+                Vec3{std::max(bolt.prevPos.x, bolt.pos.x),
+                     std::max(bolt.prevPos.y, bolt.pos.y),
+                     std::max(bolt.prevPos.z, bolt.pos.z)} +
+                    pad,
+            };
+
+            queryActiveRegion(solver, sweptBox, octree, grid32, grid64, scene.bodies, boltCandidates);
+
+            int hitIdx = -1;
+            float bestDistSq = 1e30f;
+            for (uint32_t idx : boltCandidates) {
+                const Body& target = scene.bodies[idx];
+                if (segmentHitsSphere(bolt.prevPos, bolt.pos, target.position, target.radius + bolt.radius)) {
+                    const float dSq = Vec3::distanceSq(bolt.prevPos, target.position);
+                    if (dSq < bestDistSq) {
+                        bestDistSq = dSq;
+                        hitIdx = static_cast<int>(idx);
+                    }
                 }
             }
+
+            if (hitIdx >= 0) {
+                Body& hitBody = scene.bodies[static_cast<std::size_t>(hitIdx)];
+                spawnExplosionSparks(sparks, hitBody.position, fxRng, 14);
+                respawnAsteroid(hitBody, static_cast<std::size_t>(hitIdx), scene, simCfg, distMode, fxRng);
+                score += 100 * combo;
+                combo = std::min(16, combo + 1);
+                comboTimer = 2.5f;
+                hitMarkerTimer = 0.16f;
+                ++destroyedCount;
+
+                bolts[i] = bolts.back();
+                bolts.pop_back();
+                continue;
+            }
+
+            ++i;
         }
+
+        // Update explosion sparks
+        for (std::size_t i = 0; i < sparks.size();) {
+            sparks[i].pos = Vector3Add(sparks[i].pos, Vector3Scale(sparks[i].vel, dt));
+            sparks[i].life -= dt;
+            if (sparks[i].life <= 0.0f) {
+                sparks[i] = sparks.back();
+                sparks.pop_back();
+            } else {
+                ++i;
+            }
+        }
+
+        // Ship proximity & hull collision check
+        const Vec3 shipPos = toVec3(ship.position);
+        const Vec3 radarExt{90.0f, 90.0f, 90.0f};
+        const AABB radarBox{shipPos - radarExt, shipPos + radarExt};
+        queryActiveRegion(solver, radarBox, octree, grid32, grid64, scene.bodies, shipNearby);
 
         bool hitThisFrame = false;
         for (uint32_t idx : shipNearby) {
@@ -473,6 +724,30 @@ int main() {
         if (hitThisFrame && ship.impactTimer <= 0.0f) {
             ++ship.hullHits;
             ship.impactTimer = 0.35f;
+            spawnExplosionSparks(sparks, shipPos, fxRng, 10);
+        }
+
+        // Forward target lock query (180 units ahead of ship)
+        int lockedIdx = -1;
+        if (chaseCamera) {
+            const Vec3 fwd = toVec3(ship.forward());
+            const Vec3 aimCenter = shipPos + fwd * 120.0f;
+            const Vec3 aimExt{75.0f, 75.0f, 75.0f};
+            queryActiveRegion(solver, {aimCenter - aimExt, aimCenter + aimExt},
+                              octree, grid32, grid64, scene.bodies, aimCandidates);
+            float bestScore = 1e30f;
+            for (uint32_t idx : aimCandidates) {
+                const Vec3 toTarget = scene.bodies[idx].position - shipPos;
+                const float along = Vec3::dot(toTarget, fwd);
+                if (along < 15.0f || along > 260.0f) {
+                    continue;
+                }
+                const float perpSq = toTarget.lengthSq() - along * along;
+                if (perpSq < 18.0f * 18.0f && along < bestScore) {
+                    bestScore = along;
+                    lockedIdx = static_cast<int>(idx);
+                }
+            }
         }
 
         // Partition asteroids into normal vs colliding instance matrices
@@ -497,6 +772,9 @@ int main() {
         }
 
         // Camera update
+        const float targetFov = (chaseCamera && shiftHeld && IsKeyDown(KEY_W)) ? 63.0f : 55.0f;
+        camera.fovy += (targetFov - camera.fovy) * std::min(1.0f, 6.0f * dt);
+
         if (chaseCamera) {
             const Vector3 fwd = ship.forward();
             camera.position = Vector3Add(ship.position, Vector3Add(Vector3Scale(fwd, -48.0f), {0.0f, 15.0f, 0.0f}));
@@ -526,7 +804,27 @@ int main() {
                               static_cast<int>(collideTransforms.size()));
         }
 
+        // Draw plasma bolts
+        for (const BlasterBolt& bolt : bolts) {
+            const Vector3 tail = toRayVec(bolt.prevPos);
+            const Vector3 head = toRayVec(bolt.pos);
+            DrawCylinderEx(tail, head, 0.9f, 0.9f, 6, {90, 245, 255, 255});
+            DrawSphere(head, 1.35f, WHITE);
+        }
+
+        // Draw explosion sparks
+        for (const SparkParticle& sp : sparks) {
+            const float alpha = std::clamp(sp.life / sp.maxLife, 0.0f, 1.0f);
+            Color c = sp.color;
+            c.a = static_cast<unsigned char>(alpha * 255.0f);
+            DrawCube(sp.pos, 1.6f * alpha, 1.6f * alpha, 1.6f * alpha, c);
+        }
+
         drawShipModel(ship);
+
+        if (lockedIdx >= 0) {
+            drawWireBox(scene.bodies[static_cast<std::size_t>(lockedIdx)].bounds(), {90, 255, 170, 230});
+        }
 
         if (showWireframes) {
             drawWireBox(simCfg.worldBounds, {60, 80, 120, 120});
@@ -545,9 +843,32 @@ int main() {
 
         EndMode3D();
 
-        // HUD Panel
-        DrawRectangle(14, 14, 470, 232, {10, 14, 26, 210});
-        DrawRectangleLines(14, 14, 470, 232, {75, 110, 165, 220});
+        // Aiming reticle in chase view
+        if (chaseCamera) {
+            const Vector3 aimWorld = Vector3Add(ship.position, Vector3Scale(ship.forward(), 180.0f));
+            const Vector2 reticle = GetWorldToScreen(aimWorld, camera);
+            const Color retCol = (lockedIdx >= 0) ? Color{90, 255, 170, 220} : Color{180, 220, 255, 165};
+            DrawCircleLines(static_cast<int>(reticle.x), static_cast<int>(reticle.y), 14.0f, retCol);
+            DrawLine(static_cast<int>(reticle.x) - 20, static_cast<int>(reticle.y),
+                     static_cast<int>(reticle.x) - 8, static_cast<int>(reticle.y), retCol);
+            DrawLine(static_cast<int>(reticle.x) + 8, static_cast<int>(reticle.y),
+                     static_cast<int>(reticle.x) + 20, static_cast<int>(reticle.y), retCol);
+            DrawLine(static_cast<int>(reticle.x), static_cast<int>(reticle.y) - 20,
+                     static_cast<int>(reticle.x), static_cast<int>(reticle.y) - 8, retCol);
+            DrawLine(static_cast<int>(reticle.x), static_cast<int>(reticle.y) + 8,
+                     static_cast<int>(reticle.x), static_cast<int>(reticle.y) + 20, retCol);
+
+            if (hitMarkerTimer > 0.0f) {
+                DrawLine(static_cast<int>(reticle.x) - 10, static_cast<int>(reticle.y) - 10,
+                         static_cast<int>(reticle.x) + 10, static_cast<int>(reticle.y) + 10, GOLD);
+                DrawLine(static_cast<int>(reticle.x) - 10, static_cast<int>(reticle.y) + 10,
+                         static_cast<int>(reticle.x) + 10, static_cast<int>(reticle.y) - 10, GOLD);
+            }
+        }
+
+        // HUD Panel (Left: Solver & Performance)
+        DrawRectangle(14, 14, 480, 232, {10, 14, 26, 210});
+        DrawRectangleLines(14, 14, 480, 232, {75, 110, 165, 220});
 
         const Color sCol = solverColor(solver);
         DrawText(TextFormat("Solver [TAB]: %s", solverName(solver)), 26, 24, 19, sCol);
@@ -583,14 +904,23 @@ int main() {
                             highlightCollisions ? "ON" : "OFF"),
                  26, 212, 15, GRAY);
 
+        // HUD Panel (Top-Right: Blaster Scoreboard)
+        const int w = GetScreenWidth();
+        DrawRectangle(w - 270, 14, 256, 112, {10, 14, 26, 210});
+        DrawRectangleLines(w - 270, 14, 256, 112, {75, 110, 165, 220});
+        DrawText(TextFormat("SCORE: %d", score), w - 254, 24, 22, GOLD);
+        DrawText(TextFormat("Blasted: %d   |   Combo: x%d", destroyedCount, combo),
+                 w - 254, 58, 17, Color{120, 245, 255, 255});
+        DrawText(TextFormat("Active Bolts: %zu", bolts.size()),
+                 w - 254, 88, 16, LIGHTGRAY);
+
         // Controls footer
         const int h = GetScreenHeight();
-        DrawRectangle(14, h - 40, 820, 28, {10, 14, 26, 195});
-        DrawText("Flight: W/S Thrust | A/D Turn | Up/Down Pitch | Q/E Up/Down | Shift Boost | R Reset",
+        DrawRectangle(14, h - 40, 960, 28, {10, 14, 26, 195});
+        DrawText("Flight: W/S Thrust | A/D Turn | Up/Down Pitch | Q/E Up/Down | Shift Boost | Space/Click: Fire Blaster | R Reset",
                  24, h - 33, 15, LIGHTGRAY);
 
         if (ship.impactTimer > 0.0f) {
-            const int w = GetScreenWidth();
             DrawText("HULL IMPACT!", w / 2 - 95, 28, 28, RED);
         }
 

@@ -115,5 +115,8 @@ Let $N$ = number of dynamic bodies, $R$ = spatial resolution per axis (for Octre
 4. **Editor IntelliSense Errors in `octree.cpp`:**
    - *What went wrong:* Opening `src/octree.cpp` showed cascading `#include "octree.hpp"` and C++17 errors in the IDE even though `make` passed cleanly.
    - *How we fixed it:* Diagnosed missing language-server flags (`-Iinclude -std=c++17`) and generated `compile_commands.json` + `.clangd` + `.vscode/c_cpp_properties.json`, verified with `clangd --check`.
+5. **3D `raylib` Integration (`raymath.h` Warnings & Preserving Cluster Indices on Destruction):**
+   - *Issues encountered:* Including `raymath.h` with `-I` triggered `-Wmissing-field-initializers` under `-Wall -Wextra -Werror` due to C `{ 0 }` aggregate initializers; additionally, erasing blasted asteroids from `scene.bodies` would shift `i % hubCount` indices and break orbital cluster assignments.
+   - *How we fixed them:* Switched `raylib` include flags to `-isystem` in `Makefile`, added `UniformGrid3D::queryAABB` (verified against `Octree::queryAABB` in `tests/test_collision.cpp`) so swept blaster bolts and target-lock queries run on the active spatial structure, and respawned destroyed asteroids cleanly onto their cluster outer edge to keep $N$ and hub assignments invariant.
 
-*(This section will continue tracking any bugs, rendering bottlenecks, or design changes encountered while building the `raylib` 3D demo and plotting scripts.)*
+*(This section will continue tracking any bugs, rendering bottlenecks, or design changes encountered while expanding gameplay and generating benchmark plots.)*

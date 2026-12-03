@@ -128,10 +128,17 @@ void testOctreeQueryAABB() {
     Octree octree(world, {6, 5});
     octree.rebuild(bodies);
 
+    UniformGrid3D grid(world, {16});
+    grid.rebuild(bodies);
+
     const AABB region{{-20.0f, -15.0f, -10.0f}, {25.0f, 30.0f, 15.0f}};
-    std::vector<uint32_t> got;
-    octree.queryAABB(region, bodies, got);
-    std::sort(got.begin(), got.end());
+    std::vector<uint32_t> gotOct;
+    octree.queryAABB(region, bodies, gotOct);
+    std::sort(gotOct.begin(), gotOct.end());
+
+    std::vector<uint32_t> gotGrid;
+    grid.queryAABB(region, bodies, gotGrid);
+    std::sort(gotGrid.begin(), gotGrid.end());
 
     std::vector<uint32_t> expected;
     for (uint32_t i = 0; i < static_cast<uint32_t>(bodies.size()); ++i) {
@@ -139,7 +146,8 @@ void testOctreeQueryAABB() {
             expected.push_back(i);
         }
     }
-    assert(got == expected);
+    assert(gotOct == expected);
+    assert(gotGrid == expected);
 }
 
 }  // namespace

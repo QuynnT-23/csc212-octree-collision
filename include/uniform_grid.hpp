@@ -23,6 +23,10 @@ public:
                           std::vector<CollisionPair>& outPairs,
                           BroadPhaseStats* outStats = nullptr) const;
 
+    void queryAABB(const AABB& region,
+                   const std::vector<Body>& bodies,
+                   std::vector<uint32_t>& outBodyIndices) const;
+
     const AABB& worldBounds() const { return worldBounds_; }
     const UniformGridConfig& config() const { return config_; }
 
