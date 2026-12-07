@@ -118,5 +118,8 @@ Let $N$ = number of dynamic bodies, $R$ = spatial resolution per axis (for Octre
 5. **3D `raylib` Integration (`raymath.h` Warnings & Preserving Cluster Indices on Destruction):**
    - *Issues encountered:* Including `raymath.h` with `-I` triggered `-Wmissing-field-initializers` under `-Wall -Wextra -Werror` due to C `{ 0 }` aggregate initializers; additionally, erasing blasted asteroids from `scene.bodies` would shift `i % hubCount` indices and break orbital cluster assignments.
    - *How we fixed them:* Switched `raylib` include flags to `-isystem` in `Makefile`, added `UniformGrid3D::queryAABB` (verified against `Octree::queryAABB` in `tests/test_collision.cpp`) so swept blaster bolts and target-lock queries run on the active spatial structure, and respawned destroyed asteroids cleanly onto their cluster outer edge to keep $N$ and hub assignments invariant.
+6. **3D Ship Asset Crash (`tinyobj_loader_c` N-Gon Assertion on `Omen.obj`):**
+   - *What went wrong:* Launching `octree_demo` after integrating `assets/ship/Omen.obj` aborted immediately with `Assertion failed: (3 * num_f < TINYOBJ_MAX_FACES_PER_F_LINE)` inside `tinyobj_loader_c.h` because the exported Blender `.obj` contained 5-, 7-, and 8-vertex polygon faces.
+   - *How we fixed it:* Fan-triangulated all faces in `assets/ship/Omen.obj` into 1,426 pure 3-vertex triangles, verified all 5 skin textures (`2048x2048`) load cleanly, and confirmed `octree_demo` launches without error.
 
 *(This section will continue tracking any bugs, rendering bottlenecks, or design changes encountered while expanding gameplay and generating benchmark plots.)*

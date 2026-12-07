@@ -8,6 +8,7 @@
 #include "raymath.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -95,6 +96,84 @@ void main()
     finalColor = vec4(lit, colDiffuse.a);
 }
 )";
+
+const char* kShipVS = R"(
+#version 330
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec3 vertexNormal;
+
+uniform mat4 mvp;
+uniform mat4 matModel;
+
+out vec2 fragTexCoord;
+out vec3 fragNormal;
+
+void main()
+{
+    fragTexCoord = vertexTexCoord;
+    fragNormal = normalize(mat3(matModel) * vertexNormal);
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+)";
+
+const char* kShipFS = R"(
+#version 330
+in vec2 fragTexCoord;
+in vec3 fragNormal;
+
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+
+out vec4 finalColor;
+
+void main()
+{
+    vec4 texel = texture(texture0, fragTexCoord) * colDiffuse;
+    vec3 n = normalize(fragNormal);
+    vec3 sunDir = normalize(vec3(0.55, 0.75, 0.40));
+    float diff = max(dot(n, sunDir), 0.0);
+    float backRim = max(dot(n, -sunDir), 0.0) * 0.25;
+    vec3 lit = texel.rgb * (0.35 + 0.78 * diff + backRim);
+    finalColor = vec4(lit, texel.a);
+}
+)";
+
+struct ShipSkinInfo {
+    const char* name;
+    const char* path;
+    Color badgeColor;
+};
+
+constexpr std::array<ShipSkinInfo, 5> kShipSkins = {{
+    {"Blue", "assets/ship/Omen_Blue.png", {110, 210, 255, 255}},
+    {"Orange", "assets/ship/Omen_Orange.png", {255, 165, 70, 255}},
+    {"Green", "assets/ship/Omen_Green.png", {90, 235, 150, 255}},
+    {"Purple", "assets/ship/Omen_Purple.png", {195, 125, 255, 255}},
+    {"Red", "assets/ship/Omen_Red.png", {255, 95, 95, 255}},
+}};
+
+std::string resolveAssetPath(const char* relPath) {
+    if (FileExists(relPath)) {
+        return relPath;
+    }
+    const std::string nested = std::string("csc212-octree-collison/") + relPath;
+    if (FileExists(nested.c_str())) {
+        return nested;
+    }
+    return relPath;
+}
+
+void applyShipSkin(Model& model, const std::array<Texture2D, 5>& textures, std::size_t skinIdx) {
+    const Texture2D& tex = textures[skinIdx];
+    if (tex.id == 0) {
+        return;
+    }
+    for (int i = 0; i < model.materialCount; ++i) {
+        SetMaterialTexture(&model.materials[i], MATERIAL_MAP_DIFFUSE, tex);
+        model.materials[i].maps[MATERIAL_MAP_DIFFUSE].color = WHITE;
+    }
+}
 
 struct PlayerShip {
     Vector3 position{0.0f, 35.0f, -240.0f};
@@ -321,16 +400,43 @@ void updateShip(PlayerShip& ship, const AABB& worldBounds, float dt) {
     }
 }
 
-void drawShipModel(const PlayerShip& ship) {
-    const Vector3 fwd = ship.forward();
-    const Vector3 baseRight = Vector3Normalize(ship.right());
-    const Vector3 baseUp = Vector3Normalize(Vector3CrossProduct(baseRight, fwd));
+void drawShipModel(const PlayerShip& ship, Model* omenModel, bool hasOmenModel) {
+    const Vector3 fwd = Vector3Normalize(ship.forward());
+    const Vector3 baseLeft = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, fwd));
+    const Vector3 baseUp = Vector3CrossProduct(fwd, baseLeft);
 
     const float cb = std::cos(ship.bank);
     const float sb = std::sin(ship.bank);
-    const Vector3 right = Vector3Add(Vector3Scale(baseRight, cb), Vector3Scale(baseUp, sb));
-    const Vector3 up = Vector3Normalize(Vector3CrossProduct(right, fwd));
+    const Vector3 left = Vector3Add(Vector3Scale(baseLeft, cb), Vector3Scale(baseUp, sb));
+    const Vector3 up = Vector3CrossProduct(fwd, left);
 
+    if (hasOmenModel && omenModel != nullptr) {
+        constexpr float kShipScale = 1.35f;
+        Matrix xform = MatrixIdentity();
+        xform.m0 = left.x * kShipScale;
+        xform.m1 = left.y * kShipScale;
+        xform.m2 = left.z * kShipScale;
+        xform.m4 = up.x * kShipScale;
+        xform.m5 = up.y * kShipScale;
+        xform.m6 = up.z * kShipScale;
+        xform.m8 = fwd.x * kShipScale;
+        xform.m9 = fwd.y * kShipScale;
+        xform.m10 = fwd.z * kShipScale;
+        omenModel->transform = xform;
+
+        const Color tint = (ship.impactTimer > 0.0f) ? Color{255, 110, 110, 255} : WHITE;
+        DrawModel(*omenModel, ship.position, 1.0f, tint);
+
+        if (IsKeyDown(KEY_W)) {
+            const Vector3 thruster = Vector3Add(ship.position, Vector3Scale(fwd, -5.2f));
+            const Vector3 exhaust = Vector3Add(thruster, Vector3Scale(fwd, -7.0f));
+            DrawCylinderEx(thruster, exhaust, 2.2f, 0.2f, 8, ORANGE);
+            DrawCylinderEx(thruster, Vector3Add(thruster, Vector3Scale(fwd, -4.0f)), 1.2f, 0.1f, 6, GOLD);
+        }
+        return;
+    }
+
+    const Vector3 right = Vector3Scale(left, -1.0f);
     const Vector3 nose = Vector3Add(ship.position, Vector3Scale(fwd, 12.0f));
     const Vector3 tail = Vector3Add(ship.position, Vector3Scale(fwd, -8.0f));
     const Vector3 leftWing = Vector3Add(tail, Vector3Scale(right, -9.5f));
@@ -796,6 +902,7 @@ void drawShipTelemetryPanel(const PlayerShip& ship,
                             const AABB& worldBounds,
                             float nearestHazardDist,
                             bool boosting,
+                            std::size_t skinIdx,
                             int screenH) {
     const int w = 296;
     const int h = 136;
@@ -811,6 +918,12 @@ void drawShipTelemetryPanel(const PlayerShip& ship,
     if (boosting) {
         DrawRectangle(x + w - 68, y + 5, 58, 18, {255, 145, 40, 215});
         DrawText("BOOST", x + w - 61, y + 8, 12, {10, 14, 26, 255});
+    } else {
+        const ShipSkinInfo& skin = kShipSkins[skinIdx];
+        DrawRectangle(x + w - 18, y + 8, 10, 10, skin.badgeColor);
+        const char* skinLbl = TextFormat("[K] %s", skin.name);
+        const int sw = MeasureText(skinLbl, 12);
+        DrawText(skinLbl, x + w - 24 - sw, y + 7, 12, skin.badgeColor);
     }
 
     // Speed readout + thrust gauge
@@ -961,7 +1074,7 @@ void drawProximityRadar(const PlayerShip& ship,
 }
 
 void drawControlsBar(int screenW, int screenH) {
-    const char* text = "W/S Thrust | A/D Turn | Up/Down Pitch | Q/E Elev | Shift Boost | Space/Click Fire | C HUD | R Reset";
+    const char* text = "W/S Thrust | A/D Turn | Q/E Elev | Shift Boost | Space/Click Fire | K/1-5 Skin | C HUD | R Reset";
     const int textW = MeasureText(text, 14);
     const int padX = 16;
     const int barW = textW + padX * 2;
@@ -974,7 +1087,7 @@ void drawControlsBar(int screenW, int screenH) {
         drawHudFrame(x, y, barW, barH, {75, 125, 185, 200}, 190);
         DrawText(text, x + padX, y + 7, 14, LIGHTGRAY);
     } else if (screenW > 640) {
-        const char* compact = "WASD/Arrows Fly | Shift Boost | Space/Click Fire | TAB Solver | C HUD";
+        const char* compact = "WASD Fly | Space Fire | K Skin | TAB Solver | C HUD";
         const int cw = MeasureText(compact, 13);
         const int cx = screenW / 2 - (cw + 20) / 2;
         if (cx > 320 && (cx + cw + 20) < (screenW - 228)) {
@@ -1058,6 +1171,35 @@ int main() {
     collideMat.shader = instShader;
     collideMat.maps[MATERIAL_MAP_DIFFUSE].color = {255, 95, 60, 255};
 
+    // Load Omen starfighter model & 5 selectable skins
+    Shader shipShader = LoadShaderFromMemory(kShipVS, kShipFS);
+    shipShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(shipShader, "mvp");
+    shipShader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocation(shipShader, "matModel");
+
+    Model omenModel{};
+    bool hasOmenModel = false;
+    std::array<Texture2D, 5> shipSkinTextures{};
+    std::size_t activeSkin = 0;
+
+    const std::string omenPath = resolveAssetPath("assets/ship/Omen.obj");
+    if (FileExists(omenPath.c_str())) {
+        omenModel = LoadModel(omenPath.c_str());
+        if (omenModel.meshCount > 0) {
+            hasOmenModel = true;
+            for (int i = 0; i < omenModel.materialCount; ++i) {
+                omenModel.materials[i].shader = shipShader;
+            }
+            for (std::size_t s = 0; s < kShipSkins.size(); ++s) {
+                const std::string texPath = resolveAssetPath(kShipSkins[s].path);
+                if (FileExists(texPath.c_str())) {
+                    shipSkinTextures[s] = LoadTexture(texPath.c_str());
+                    SetTextureFilter(shipSkinTextures[s], TEXTURE_FILTER_BILINEAR);
+                }
+            }
+            applyShipSkin(omenModel, shipSkinTextures, activeSkin);
+        }
+    }
+
     std::vector<Matrix> normalTransforms;
     std::vector<Matrix> collideTransforms;
     std::vector<uint8_t> collidingFlags;
@@ -1103,6 +1245,20 @@ int main() {
         }
         if (IsKeyPressed(KEY_C)) {
             compactHud = !compactHud;
+        }
+        if (IsKeyPressed(KEY_K)) {
+            activeSkin = (activeSkin + 1) % kShipSkins.size();
+            if (hasOmenModel) {
+                applyShipSkin(omenModel, shipSkinTextures, activeSkin);
+            }
+        }
+        for (std::size_t s = 0; s < kShipSkins.size(); ++s) {
+            if (IsKeyPressed(KEY_ONE + static_cast<int>(s))) {
+                activeSkin = s;
+                if (hasOmenModel) {
+                    applyShipSkin(omenModel, shipSkinTextures, activeSkin);
+                }
+            }
         }
         if (IsKeyPressed(KEY_R)) {
             scene = generateScene(simCfg, distMode);
@@ -1386,7 +1542,7 @@ int main() {
             DrawCube(sp.pos, 1.6f * alpha, 1.6f * alpha, 1.6f * alpha, c);
         }
 
-        drawShipModel(ship);
+        drawShipModel(ship, &omenModel, hasOmenModel);
 
         if (lockedIdx >= 0) {
             drawWireBox(scene.bodies[static_cast<std::size_t>(lockedIdx)].bounds(), {90, 255, 170, 230});
@@ -1425,7 +1581,7 @@ int main() {
         if (!compactHud) {
             drawSolverPanel(solver, distMode, simCfg.bodyCount, buildMs, queryMs, stats, pairs.size(),
                             chaseCamera, showWireframes, highlightCollisions, paused);
-            drawShipTelemetryPanel(ship, simCfg.worldBounds, nearestHazardDist, boosting, h);
+            drawShipTelemetryPanel(ship, simCfg.worldBounds, nearestHazardDist, boosting, activeSkin, h);
             drawControlsBar(w, h);
         } else {
             drawHudFrame(16, 16, 210, 32, solverColor(solver), 185);
@@ -1449,6 +1605,15 @@ int main() {
         EndDrawing();
     }
 
+    if (hasOmenModel) {
+        UnloadModel(omenModel);
+    }
+    for (Texture2D& tex : shipSkinTextures) {
+        if (tex.id != 0) {
+            UnloadTexture(tex);
+        }
+    }
+    UnloadShader(shipShader);
     UnloadMaterial(normalMat);
     UnloadMaterial(collideMat);
     UnloadShader(instShader);
