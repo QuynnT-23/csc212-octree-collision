@@ -96,6 +96,8 @@ Let $N$ = number of dynamic bodies, $R$ = spatial resolution per axis (for Octre
   - `Grid(32)`: **15.144 ms/frame**, **815.625 KB** (`32,768` cells), `24,261` pairs
   - `Grid(64)`: **6.327 ms/frame**, **6,199.684 KB** (`262,144` cells), `24,261` pairs
 
+- **`demo_raylib.cpp` Arcade Game Loop:** Added **Arcade Mode** (`[G]` toggle vs. Sandbox) featuring golden **Salvage Data Cores** spawned inside asteroid clusters, escalating **Waves** (`3,000` → `18,000` asteroids), **Shield integrity** (`100%` with `0.75s` impact grace frames and Game Over screen), and an **EMP Repulsor Shockwave** (`[X]` / Right-Click) that uses `queryAABB` to repel nearby rocks while briefly lighting up the queried Octree leaves / Grid cells.
+
 > **TODO (Plots & 3D Demo Numbers):** Generate PNG/SVG plots from `benchmarks/results.csv` (Total Time vs. $N$, Query Time vs. $N$, and Memory vs. $N$ for Uniform & Clustered) and add live `raylib` 3D demo FPS measurements & screenshots once integrated.
 
 ---
@@ -121,5 +123,8 @@ Let $N$ = number of dynamic bodies, $R$ = spatial resolution per axis (for Octre
 6. **3D Ship Asset Crash (`tinyobj_loader_c` N-Gon Assertion on `Omen.obj`):**
    - *What went wrong:* Launching `octree_demo` after integrating `assets/ship/Omen.obj` aborted immediately with `Assertion failed: (3 * num_f < TINYOBJ_MAX_FACES_PER_F_LINE)` inside `tinyobj_loader_c.h` because the exported Blender `.obj` contained 5-, 7-, and 8-vertex polygon faces.
    - *How we fixed it:* Fan-triangulated all faces in `assets/ship/Omen.obj` into 1,426 pure 3-vertex triangles, verified all 5 skin textures (`2048x2048`) load cleanly, and confirmed `octree_demo` launches without error.
+7. **High-Poly Asteroid FBX & Rendering Upgrades:**
+   - *What we rejected:* Importing the raw `asteroid.fbx` / `asteroid2.fbx` sculpts directly—each file was `7.3 MB` with `126,978` vertices (`~254k` triangles) and no embedded textures, which `raylib` cannot load natively and which would overwhelm the GPU at `10,000+` instances.
+   - *How we solved it:* Radially resampled the sculpted FBX surface onto a `162`-vertex / `320`-triangle `assets/asteroids/asteroid.obj` mesh, paired it with a triplanar-mapped basalt texture (`assets/asteroids/asteroid_diffuse.png`) and precomputed 64-entry rotation table for zero-trig instancing, added a 360° equirectangular nebula skybox (`assets/space/space_skybox.png`), and upgraded blaster bolts/sparks to additive-blended glow beams.
 
 *(This section will continue tracking any bugs, rendering bottlenecks, or design changes encountered while expanding gameplay and generating benchmark plots.)*

@@ -6,6 +6,7 @@
 
 #include "raylib.h"
 #include "raymath.h"
+#include "rlgl.h"
 
 #include <algorithm>
 #include <array>
@@ -66,12 +67,14 @@ in mat4 instanceTransform;
 uniform mat4 mvp;
 
 out vec3 fragNormal;
-out vec3 fragWorldPos;
+out vec3 fragLocalPos;
+out vec3 fragLocalNormal;
 
 void main()
 {
     vec4 worldPos = instanceTransform * vec4(vertexPosition, 1.0);
-    fragWorldPos = worldPos.xyz;
+    fragLocalPos = vertexPosition;
+    fragLocalNormal = vertexNormal;
     fragNormal = normalize(mat3(instanceTransform) * vertexNormal);
     gl_Position = mvp * worldPos;
 }
@@ -80,20 +83,64 @@ void main()
 const char* kInstancedFS = R"(
 #version 330
 in vec3 fragNormal;
-in vec3 fragWorldPos;
+in vec3 fragLocalPos;
+in vec3 fragLocalNormal;
 
+uniform sampler2D texture0;
 uniform vec4 colDiffuse;
 
 out vec4 finalColor;
 
 void main()
 {
+    vec3 blend = abs(normalize(fragLocalNormal));
+    blend = max(blend, vec3(0.0001));
+    blend /= (blend.x + blend.y + blend.z);
+
+    vec2 uvX = fragLocalPos.zy * 0.45 + 0.5;
+    vec2 uvY = fragLocalPos.xz * 0.45 + 0.5;
+    vec2 uvZ = fragLocalPos.xy * 0.45 + 0.5;
+
+    vec3 rockTex = texture(texture0, uvX).rgb * blend.x +
+                   texture(texture0, uvY).rgb * blend.y +
+                   texture(texture0, uvZ).rgb * blend.z;
+
+    vec3 surface = mix(vec3(0.55), rockTex * 2.4, 0.85) * colDiffuse.rgb;
+
     vec3 n = normalize(fragNormal);
     vec3 sunDir = normalize(vec3(0.55, 0.75, 0.40));
     float diff = max(dot(n, sunDir), 0.0);
-    float backRim = max(dot(n, -sunDir), 0.0) * 0.18;
-    vec3 lit = colDiffuse.rgb * (0.24 + 0.82 * diff + backRim);
+    float backRim = max(dot(n, -sunDir), 0.0) * 0.20;
+    vec3 lit = surface * (0.28 + 0.85 * diff + backRim);
     finalColor = vec4(lit, colDiffuse.a);
+}
+)";
+
+const char* kSkyboxVS = R"(
+#version 330
+in vec3 vertexPosition;
+uniform mat4 mvp;
+out vec3 fragDir;
+
+void main()
+{
+    fragDir = vertexPosition;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+)";
+
+const char* kSkyboxFS = R"(
+#version 330
+in vec3 fragDir;
+uniform sampler2D texture0;
+out vec4 finalColor;
+
+void main()
+{
+    vec3 d = normalize(fragDir);
+    float u = atan(d.z, d.x) * 0.15915494 + 0.5;
+    float v = 0.5 - asin(clamp(d.y, -1.0, 1.0)) * 0.31830989;
+    finalColor = texture(texture0, vec2(u, v));
 }
 )";
 
@@ -182,8 +229,11 @@ struct PlayerShip {
     float pitch = 0.0f;  // radians
     float bank = 0.0f;   // visual wing roll
     float radius = 7.5f;
+    float shield = 100.0f;
+    float invulnTimer = 0.0f;
     float impactTimer = 0.0f;
     float fireCooldown = 0.0f;
+    float empCooldown = 0.0f;
     int hullHits = 0;
 
     Vector3 forward() const {
@@ -214,6 +264,21 @@ struct SparkParticle {
     float life = 0.0f;
     float maxLife = 0.5f;
     Color color{255, 180, 60, 255};
+};
+
+struct DataCore {
+    Vec3 position;
+    float radius = 9.0f;
+    float spin = 0.0f;
+    bool collected = false;
+};
+
+struct EmpWave {
+    Vector3 origin{};
+    float timer = 0.0f;
+    float duration = 0.65f;
+    float maxRadius = 165.0f;
+    std::vector<AABB> queriedBoxes;
 };
 
 Vec3 toVec3(Vector3 v) { return {v.x, v.y, v.z}; }
@@ -330,6 +395,36 @@ void respawnAsteroid(Body& b,
     b.velocity = tangent * (std::sqrt(cfg.clusterOrbitStiffness) * len);
 }
 
+void spawnDataCores(std::vector<DataCore>& cores,
+                    const SimulationScene& scene,
+                    const SimulationConfig& cfg,
+                    DistributionMode mode,
+                    int count,
+                    std::mt19937& rng) {
+    cores.clear();
+    const Vec3 minB = cfg.worldBounds.min;
+    const Vec3 maxB = cfg.worldBounds.max;
+
+    for (int i = 0; i < count; ++i) {
+        Vec3 pos;
+        if (mode == DistributionMode::Clustered && !scene.clusterHubs.empty()) {
+            const Vec3& hub = scene.clusterHubs[static_cast<std::size_t>(i) % scene.clusterHubs.size()];
+            std::normal_distribution<float> off(0.0f, cfg.clusterStdDev * 0.9f);
+            pos = {
+                std::clamp(hub.x + off(rng), minB.x + 60.0f, maxB.x - 60.0f),
+                std::clamp(hub.y + off(rng), minB.y + 60.0f, maxB.y - 60.0f),
+                std::clamp(hub.z + off(rng), minB.z + 60.0f, maxB.z - 60.0f),
+            };
+        } else {
+            std::uniform_real_distribution<float> dx(minB.x + 120.0f, maxB.x - 120.0f);
+            std::uniform_real_distribution<float> dy(minB.y + 120.0f, maxB.y - 120.0f);
+            std::uniform_real_distribution<float> dz(minB.z + 120.0f, maxB.z - 120.0f);
+            pos = {dx(rng), dy(rng), dz(rng)};
+        }
+        cores.push_back({pos, 9.0f, static_cast<float>(i) * 0.9f, false});
+    }
+}
+
 void resetShip(PlayerShip& ship, const SimulationScene& scene) {
     if (!scene.clusterHubs.empty()) {
         const Vec3& h = scene.clusterHubs[0];
@@ -341,13 +436,21 @@ void resetShip(PlayerShip& ship, const SimulationScene& scene) {
     ship.yaw = 0.0f;
     ship.pitch = -0.08f;
     ship.bank = 0.0f;
+    ship.shield = 100.0f;
+    ship.invulnTimer = 0.0f;
     ship.impactTimer = 0.0f;
     ship.fireCooldown = 0.0f;
+    ship.empCooldown = 0.0f;
 }
 
-void updateShip(PlayerShip& ship, const AABB& worldBounds, float dt) {
+void updateShip(PlayerShip& ship,
+                const AABB& worldBounds,
+                float dt,
+                Vector2 mouseDelta,
+                bool mouseLookActive) {
     const float turnRate = 1.85f;
     const float pitchRate = 1.45f;
+    constexpr float kMouseSens = 0.0026f;
 
     float turnInput = 0.0f;
     if (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) {
@@ -358,14 +461,21 @@ void updateShip(PlayerShip& ship, const AABB& worldBounds, float dt) {
         ship.yaw -= turnRate * dt;
         turnInput += 1.0f;
     }
-    ship.bank += (turnInput * 0.45f - ship.bank) * std::min(1.0f, 8.0f * dt);
-
     if (IsKeyDown(KEY_UP)) {
-        ship.pitch = std::clamp(ship.pitch + pitchRate * dt, -1.1f, 1.1f);
+        ship.pitch = std::clamp(ship.pitch + pitchRate * dt, -1.25f, 1.25f);
     }
     if (IsKeyDown(KEY_DOWN)) {
-        ship.pitch = std::clamp(ship.pitch - pitchRate * dt, -1.1f, 1.1f);
+        ship.pitch = std::clamp(ship.pitch - pitchRate * dt, -1.25f, 1.25f);
     }
+
+    if (mouseLookActive) {
+        ship.yaw -= mouseDelta.x * kMouseSens;
+        ship.pitch = std::clamp(ship.pitch - mouseDelta.y * kMouseSens, -1.25f, 1.25f);
+        turnInput += std::clamp(mouseDelta.x * 0.08f, -1.0f, 1.0f);
+        turnInput = std::clamp(turnInput, -1.0f, 1.0f);
+    }
+
+    ship.bank += (turnInput * 0.45f - ship.bank) * std::min(1.0f, 8.0f * dt);
 
     const Vector3 fwd = ship.forward();
     const float thrust = (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) ? 320.0f : 170.0f;
@@ -395,12 +505,22 @@ void updateShip(PlayerShip& ship, const AABB& worldBounds, float dt) {
     if (ship.impactTimer > 0.0f) {
         ship.impactTimer = std::max(0.0f, ship.impactTimer - dt);
     }
+    if (ship.invulnTimer > 0.0f) {
+        ship.invulnTimer = std::max(0.0f, ship.invulnTimer - dt);
+    }
     if (ship.fireCooldown > 0.0f) {
         ship.fireCooldown = std::max(0.0f, ship.fireCooldown - dt);
     }
+    if (ship.empCooldown > 0.0f) {
+        ship.empCooldown = std::max(0.0f, ship.empCooldown - dt);
+    }
 }
 
-void drawShipModel(const PlayerShip& ship, Model* omenModel, bool hasOmenModel) {
+void drawShipModel(const PlayerShip& ship,
+                   Model* omenModel,
+                   bool hasOmenModel,
+                   const Camera3D& camera,
+                   const Texture2D& glowTex) {
     const Vector3 fwd = Vector3Normalize(ship.forward());
     const Vector3 baseLeft = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, fwd));
     const Vector3 baseUp = Vector3CrossProduct(fwd, baseLeft);
@@ -429,9 +549,12 @@ void drawShipModel(const PlayerShip& ship, Model* omenModel, bool hasOmenModel) 
 
         if (IsKeyDown(KEY_W)) {
             const Vector3 thruster = Vector3Add(ship.position, Vector3Scale(fwd, -5.2f));
-            const Vector3 exhaust = Vector3Add(thruster, Vector3Scale(fwd, -7.0f));
-            DrawCylinderEx(thruster, exhaust, 2.2f, 0.2f, 8, ORANGE);
-            DrawCylinderEx(thruster, Vector3Add(thruster, Vector3Scale(fwd, -4.0f)), 1.2f, 0.1f, 6, GOLD);
+            const Vector3 exhaust = Vector3Add(thruster, Vector3Scale(fwd, -7.5f));
+            BeginBlendMode(BLEND_ADDITIVE);
+            DrawCylinderEx(thruster, exhaust, 2.2f, 0.2f, 8, {255, 140, 40, 220});
+            DrawCylinderEx(thruster, Vector3Add(thruster, Vector3Scale(fwd, -4.5f)), 1.2f, 0.1f, 6, {180, 240, 255, 255});
+            DrawBillboard(camera, glowTex, thruster, 12.0f, {120, 210, 255, 200});
+            EndBlendMode();
         }
         return;
     }
@@ -521,11 +644,17 @@ void drawGridOverlay(const AABB& world, std::size_t resolution, const std::vecto
     }
 }
 
-Matrix bodyToTransform(const Body& b) {
-    Matrix m = MatrixIdentity();
-    m.m0 = b.radius;
-    m.m5 = b.radius;
-    m.m10 = b.radius;
+Matrix bodyToTransform(const Body& b, const std::array<Matrix, 64>& rotTable) {
+    Matrix m = rotTable[b.id & 63];
+    m.m0 *= b.radius;
+    m.m1 *= b.radius;
+    m.m2 *= b.radius;
+    m.m4 *= b.radius;
+    m.m5 *= b.radius;
+    m.m6 *= b.radius;
+    m.m8 *= b.radius;
+    m.m9 *= b.radius;
+    m.m10 *= b.radius;
     m.m12 = b.position.x;
     m.m13 = b.position.y;
     m.m14 = b.position.z;
@@ -659,19 +788,21 @@ void drawSolverPanel(SolverKind solver,
                         highlightCollisions ? "ON" : "OFF"),
              x + 12, y + 188, 15, Color{170, 210, 245, 255});
 
-    DrawText("HUD [C]: Full   |   Pause [P]   |   Reset [R]",
+    DrawText("HUD [C]: Full  |  Mouse [L]  |  Pause [P]  |  Reset [R]",
              x + 12, y + 213, 14, {140, 160, 185, 255});
 }
 
 void drawCombatPanel(int screenW,
                      int score,
+                     int highScore,
                      int destroyedCount,
                      int combo,
                      float comboTimer,
                      float fireCooldown,
+                     float empCooldown,
                      std::size_t activeBolts) {
     const int w = 264;
-    const int h = 136;
+    const int h = 166;
     const int x = screenW - w - 16;
     const int y = 16;
 
@@ -680,6 +811,9 @@ void drawCombatPanel(int screenW,
 
     DrawRectangle(x + 2, y + 2, w - 4, 26, {16, 26, 46, 220});
     DrawText("TACTICAL COMBAT", x + 12, y + 7, 15, {160, 210, 255, 255});
+    const char* hiStr = TextFormat("HI %d", highScore);
+    const int hiW = MeasureText(hiStr, 13);
+    DrawText(hiStr, x + w - 12 - hiW, y + 8, 13, {195, 210, 235, 220});
 
     DrawText(TextFormat("SCORE  %d", score), x + 12, y + 36, 22, GOLD);
     DrawText(TextFormat("Blasted: %d", destroyedCount), x + 12, y + 66, 16, RAYWHITE);
@@ -700,6 +834,16 @@ void drawCombatPanel(int screenW,
                         activeBolts),
              x + 12, y + 106, 14, LIGHTGRAY);
     drawProgressBar(x + 188, y + 109, w - 200, 8, readyFrac, {90, 245, 255, 255}, {20, 30, 48, 220});
+
+    // EMP shockwave readiness bar (max cooldown 5.5s)
+    constexpr float kEmpMaxCd = 5.5f;
+    const float empFrac = 1.0f - std::clamp(empCooldown / kEmpMaxCd, 0.0f, 1.0f);
+    const bool empReady = (empCooldown <= 0.01f);
+    DrawText(empReady ? "EMP [X/RMB]: READY" : TextFormat("EMP [X/RMB]: %.1fs", empCooldown),
+             x + 12, y + 134, 14, empReady ? Color{90, 255, 210, 255} : GRAY);
+    drawProgressBar(x + 168, y + 137, w - 180, 8, empFrac,
+                    empReady ? Color{90, 255, 210, 255} : Color{70, 130, 175, 220},
+                    {20, 30, 48, 220});
 }
 
 void drawCompassTape(const PlayerShip& ship,
@@ -707,7 +851,11 @@ void drawCompassTape(const PlayerShip& ship,
                      DistributionMode distMode,
                      int screenW,
                      bool chaseCamera,
-                     bool paused) {
+                     bool paused,
+                     bool arcadeMode,
+                     int wave,
+                     int coresRemaining,
+                     int coresTotal) {
     const int w = (screenW >= 1360) ? 360 : std::max(220, screenW - 800);
     const int h = 44;
     const int x = screenW / 2 - w / 2;
@@ -786,18 +934,29 @@ void drawCompassTape(const PlayerShip& ship,
     DrawRectangleLines(centerX - 34, y + h + 4, 68, 18, {75, 115, 170, 190});
     DrawText(hdgText, centerX - hdgW / 2, y + h + 7, 13, {175, 235, 255, 255});
 
+    // Mission / Mode pill
+    const int collected = coresTotal - coresRemaining;
+    const char* modeText = arcadeMode
+        ? TextFormat("WAVE %d  |  CORES %d/%d  |  ARCADE [G]", wave, collected, coresTotal)
+        : "SANDBOX MODE [G]  |  FREE TEST";
+    const int mw = MeasureText(modeText, 14);
+    const Color pillBorder = arcadeMode ? GOLD : SKYBLUE;
+    DrawRectangle(centerX - mw / 2 - 12, y + h + 28, mw + 24, 22, {12, 20, 36, 210});
+    DrawRectangleLines(centerX - mw / 2 - 12, y + h + 28, mw + 24, 22, pillBorder);
+    DrawText(modeText, centerX - mw / 2, y + h + 32, 14, arcadeMode ? GOLD : SKYBLUE);
+
     if (!chaseCamera) {
         const char* orbitMsg = "SECTOR ORBIT VIEW [F]";
-        const int mw = MeasureText(orbitMsg, 14);
-        DrawRectangle(centerX - mw / 2 - 10, y + h + 28, mw + 20, 22, {20, 35, 65, 210});
-        DrawRectangleLines(centerX - mw / 2 - 10, y + h + 28, mw + 20, 22, SKYBLUE);
-        DrawText(orbitMsg, centerX - mw / 2, y + h + 32, 14, SKYBLUE);
+        const int ow = MeasureText(orbitMsg, 13);
+        DrawRectangle(centerX - ow / 2 - 10, y + h + 54, ow + 20, 20, {20, 35, 65, 210});
+        DrawRectangleLines(centerX - ow / 2 - 10, y + h + 54, ow + 20, 20, SKYBLUE);
+        DrawText(orbitMsg, centerX - ow / 2, y + h + 57, 13, SKYBLUE);
     } else if (paused) {
         const char* pauseMsg = "SIMULATION PAUSED [P]";
-        const int mw = MeasureText(pauseMsg, 14);
-        DrawRectangle(centerX - mw / 2 - 10, y + h + 28, mw + 20, 22, {65, 22, 22, 220});
-        DrawRectangleLines(centerX - mw / 2 - 10, y + h + 28, mw + 20, 22, RED);
-        DrawText(pauseMsg, centerX - mw / 2, y + h + 32, 14, WHITE);
+        const int pw = MeasureText(pauseMsg, 13);
+        DrawRectangle(centerX - pw / 2 - 10, y + h + 54, pw + 20, 20, {65, 22, 22, 220});
+        DrawRectangleLines(centerX - pw / 2 - 10, y + h + 54, pw + 20, 20, RED);
+        DrawText(pauseMsg, centerX - pw / 2, y + h + 57, 13, WHITE);
     }
 }
 
@@ -902,15 +1061,17 @@ void drawShipTelemetryPanel(const PlayerShip& ship,
                             const AABB& worldBounds,
                             float nearestHazardDist,
                             bool boosting,
+                            bool arcadeMode,
                             std::size_t skinIdx,
                             int screenH) {
     const int w = 296;
-    const int h = 136;
+    const int h = 156;
     const int x = 16;
     const int y = screenH - h - 16;
 
     const bool proximityAlert = nearestHazardDist < 28.0f;
-    const Color accent = (ship.impactTimer > 0.0f) ? RED : (proximityAlert ? ORANGE : SKYBLUE);
+    const bool lowShield = arcadeMode && ship.shield <= 35.0f;
+    const Color accent = (ship.impactTimer > 0.0f || lowShield) ? RED : (proximityAlert ? ORANGE : SKYBLUE);
     drawHudFrame(x, y, w, h, accent);
 
     DrawRectangle(x + 2, y + 2, w - 4, 24, {16, 26, 46, 220});
@@ -926,26 +1087,36 @@ void drawShipTelemetryPanel(const PlayerShip& ship,
         DrawText(skinLbl, x + w - 24 - sw, y + 7, 12, skin.badgeColor);
     }
 
+    // Shield / Hull integrity bar
+    const Color shieldCol = !arcadeMode ? Color{110, 225, 255, 255}
+                          : ((ship.shield > 60.0f) ? GREEN : ((ship.shield > 30.0f) ? GOLD : RED));
+    if (arcadeMode) {
+        DrawText(TextFormat("SHIELD %3.0f%%", ship.shield), x + 12, y + 32, 16, shieldCol);
+        drawProgressBar(x + 128, y + 36, w - 140, 10, ship.shield / 100.0f, shieldCol, {20, 30, 48, 220});
+    } else {
+        DrawText("SHIELD INVULN (SANDBOX)", x + 12, y + 33, 14, shieldCol);
+    }
+
     // Speed readout + thrust gauge
     const float speed = Vector3Length(ship.velocity);
     const Color spdCol = boosting ? ORANGE : Color{110, 235, 255, 255};
-    DrawText(TextFormat("SPD  %3.0f u/s", speed), x + 12, y + 34, 18, spdCol);
-    drawProgressBar(x + 148, y + 38, w - 160, 10, speed / 210.0f, spdCol, {20, 30, 48, 220});
+    DrawText(TextFormat("SPD  %3.0f u/s", speed), x + 12, y + 58, 17, spdCol);
+    drawProgressBar(x + 148, y + 62, w - 160, 9, speed / 210.0f, spdCol, {20, 30, 48, 220});
 
     // Hull hits & proximity status
     const Color hullCol = (ship.impactTimer > 0.0f) ? RED : (proximityAlert ? GOLD : GREEN);
-    DrawText(TextFormat("Hull Hits: %d", ship.hullHits), x + 12, y + 62, 16,
+    DrawText(TextFormat("Hits: %d", ship.hullHits), x + 12, y + 84, 15,
              (ship.impactTimer > 0.0f) ? RED : RAYWHITE);
     if (nearestHazardDist < 999.0f) {
-        DrawText(TextFormat("Nearest: %.1fu", nearestHazardDist), x + 150, y + 63, 15, hullCol);
+        DrawText(TextFormat("Nearest: %.1fu", nearestHazardDist), x + 138, y + 84, 15, hullCol);
     } else {
-        DrawText("Nearest: CLEAR", x + 150, y + 63, 15, Color{130, 200, 165, 255});
+        DrawText("Nearest: CLEAR", x + 138, y + 84, 15, Color{130, 200, 165, 255});
     }
 
     // Position & attitude
     const int pitchDeg = static_cast<int>(std::round(ship.pitch * RAD2DEG));
     DrawText(TextFormat("POS  %+.0f, %+.0f, %+.0f", ship.position.x, ship.position.y, ship.position.z),
-             x + 12, y + 88, 14, LIGHTGRAY);
+             x + 12, y + 108, 14, LIGHTGRAY);
 
     const float edgeMargin = 85.0f;
     const bool nearWall =
@@ -954,15 +1125,44 @@ void drawShipTelemetryPanel(const PlayerShip& ship,
         ship.position.z < worldBounds.min.z + edgeMargin || ship.position.z > worldBounds.max.z - edgeMargin;
 
     if (nearWall) {
-        DrawText("SECTOR BOUNDARY", x + 12, y + 110, 14, ORANGE);
+        DrawText("SECTOR BOUNDARY", x + 12, y + 130, 14, ORANGE);
     } else {
-        DrawText(TextFormat("Pitch: %+d deg   |   Radar Range: 90u", pitchDeg),
-                 x + 12, y + 110, 14, {140, 170, 205, 255});
+        DrawText(TextFormat("Pitch: %+d deg   |   Radar: 90u", pitchDeg),
+                 x + 12, y + 130, 14, {140, 170, 205, 255});
+    }
+}
+
+void drawCoreWaypoints(const PlayerShip& ship,
+                       const Camera3D& camera,
+                       const std::vector<DataCore>& cores,
+                       int screenW,
+                       int screenH) {
+    const Vector3 camFwd = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    for (const DataCore& core : cores) {
+        if (core.collected) {
+            continue;
+        }
+        const Vector3 cWorld = toRayVec(core.position);
+        const Vector3 toCore = Vector3Subtract(cWorld, camera.position);
+        if (Vector3DotProduct(toCore, camFwd) <= 0.0f) {
+            continue;
+        }
+        const Vector2 scr = GetWorldToScreen(cWorld, camera);
+        if (scr.x < 30.0f || scr.x > static_cast<float>(screenW) - 30.0f ||
+            scr.y < 30.0f || scr.y > static_cast<float>(screenH) - 30.0f) {
+            continue;
+        }
+        const float dist = Vector3Distance(ship.position, cWorld);
+        DrawPolyLines({scr.x, scr.y}, 4, 11.0f, core.spin * 40.0f, GOLD);
+        DrawText(TextFormat("CORE %.0fu", dist), static_cast<int>(scr.x) + 14,
+                 static_cast<int>(scr.y) - 6, 13, GOLD);
     }
 }
 
 void drawProximityRadar(const PlayerShip& ship,
                         const SimulationScene& scene,
+                        const std::vector<DataCore>& cores,
+                        bool arcadeMode,
                         DistributionMode distMode,
                         const std::vector<uint32_t>& shipNearby,
                         const std::vector<uint8_t>& collidingFlags,
@@ -1063,6 +1263,27 @@ void drawProximityRadar(const PlayerShip& ship,
         DrawRectangle(bx - 1, by - 1, isLocked ? 4 : 3, isLocked ? 4 : 3, blipCol);
     }
 
+    // Plot uncollected Salvage Data Cores on radar rim/interior
+    if (arcadeMode) {
+        for (const DataCore& core : cores) {
+            if (core.collected) {
+                continue;
+            }
+            const float dx = core.position.x - ship.position.x;
+            const float dz = core.position.z - ship.position.z;
+            const float localRight = dx * rightX + dz * rightZ;
+            const float localFwd = dx * fwdX + dz * fwdZ;
+            const float len = std::sqrt(localRight * localRight + localFwd * localFwd);
+            if (len > 1e-3f) {
+                const float rPlot = std::min(scopeRadius - 4.0f, (len / kRadarRange) * scopeRadius);
+                const float bx = static_cast<float>(cx) + (localRight / len) * rPlot;
+                const float by = static_cast<float>(cy) - (localFwd / len) * rPlot;
+                DrawCircle(static_cast<int>(bx), static_cast<int>(by), 3.8f, {255, 225, 75, 255});
+                DrawCircleLines(static_cast<int>(bx), static_cast<int>(by), 5.5f, {90, 255, 225, 220});
+            }
+        }
+    }
+
     // Center ship triangle
     DrawTriangle(
         {static_cast<float>(cx), static_cast<float>(cy - 5)},
@@ -1074,7 +1295,7 @@ void drawProximityRadar(const PlayerShip& ship,
 }
 
 void drawControlsBar(int screenW, int screenH) {
-    const char* text = "W/S Thrust | A/D Turn | Q/E Elev | Shift Boost | Space/Click Fire | K/1-5 Skin | C HUD | R Reset";
+    const char* text = "Mouse Look | L Cursor | WASD Fly | Q/E Elev | LMB/Space Fire | X/RMB EMP | K Skin | G Mode | R Reset";
     const int textW = MeasureText(text, 14);
     const int padX = 16;
     const int barW = textW + padX * 2;
@@ -1087,7 +1308,7 @@ void drawControlsBar(int screenW, int screenH) {
         drawHudFrame(x, y, barW, barH, {75, 125, 185, 200}, 190);
         DrawText(text, x + padX, y + 7, 14, LIGHTGRAY);
     } else if (screenW > 640) {
-        const char* compact = "WASD Fly | Space Fire | K Skin | TAB Solver | C HUD";
+        const char* compact = "Mouse Look | L Cursor | WASD Fly | LMB Fire | X EMP | TAB Solver";
         const int cw = MeasureText(compact, 13);
         const int cx = screenW / 2 - (cw + 20) / 2;
         if (cx > 320 && (cx + cw + 20) < (screenW - 228)) {
@@ -1105,10 +1326,12 @@ int main() {
 
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE);
     InitWindow(screenWidth, screenHeight, "CSC 212 - 3D Octree vs Uniform Grid Space Debris Demo");
+    rlSetClipPlanes(0.5, 6500.0);
     SetTargetFPS(0);  // Uncapped so broad-phase CPU speed differences show directly in FPS
+    DisableCursor();
 
     SimulationConfig simCfg;
-    simCfg.bodyCount = 6000;
+    simCfg.bodyCount = 3000;
     simCfg.clusterCount = 4;
     simCfg.clusterStdDev = 26.0f;
 
@@ -1129,17 +1352,34 @@ int main() {
     bool highlightCollisions = true;
     bool paused = false;
     bool compactHud = false;
+    bool arcadeMode = true;
+    bool gameOver = false;
+    bool mouseLocked = true;
+    int skipMouseFrames = 2;
     float orbitAngle = 0.0f;
+    float orbitElevation = 0.35f;
 
     std::mt19937 fxRng(777);
     std::vector<BlasterBolt> bolts;
     std::vector<SparkParticle> sparks;
     std::vector<uint32_t> boltCandidates;
+    std::vector<uint32_t> empCandidates;
+    std::vector<DataCore> dataCores;
+    EmpWave empWave;
+
+    int wave = 1;
     int score = 0;
+    int highScore = 0;
     int destroyedCount = 0;
+    int coresSalvaged = 0;
     int combo = 1;
     float comboTimer = 0.0f;
     float hitMarkerTimer = 0.0f;
+    float bannerTimer = 2.6f;
+    std::string bannerText = "WAVE 1: FLY INTO CLUSTERS TO SALVAGE CORES";
+    Color bannerColor = GOLD;
+
+    spawnDataCores(dataCores, scene, simCfg, distMode, 5, fxRng);
 
     // Background starfield
     std::vector<Vector3> stars;
@@ -1157,19 +1397,76 @@ int main() {
         }
     }
 
-    // Low-poly sphere mesh + instanced shader for 2-draw-call rendering of up to 25,000 rocks
-    Mesh rockMesh = GenMeshSphere(1.0f, 5, 6);
+    // Precompute 64 deterministic asteroid orientations for zero-trig instancing
+    std::array<Matrix, 64> rockRotTable{};
+    for (std::size_t i = 0; i < rockRotTable.size(); ++i) {
+        const float rx = static_cast<float>((i * 37) % 360) * DEG2RAD;
+        const float ry = static_cast<float>((i * 73) % 360) * DEG2RAD;
+        const float rz = static_cast<float>((i * 113) % 360) * DEG2RAD;
+        rockRotTable[i] = MatrixRotateXYZ({rx, ry, rz});
+    }
+
+    // Load sculpted low-poly asteroid mesh & triplanar rock texture
+    Model asteroidModel{};
+    bool hasAsteroidModel = false;
+    Mesh rockMesh{};
+    const std::string asteroidObjPath = resolveAssetPath("assets/asteroids/asteroid.obj");
+    if (FileExists(asteroidObjPath.c_str())) {
+        asteroidModel = LoadModel(asteroidObjPath.c_str());
+        if (asteroidModel.meshCount > 0) {
+            hasAsteroidModel = true;
+            rockMesh = asteroidModel.meshes[0];
+        }
+    }
+    if (!hasAsteroidModel) {
+        rockMesh = GenMeshSphere(1.0f, 5, 6);
+    }
+
+    Texture2D asteroidTex{};
+    const std::string asteroidTexPath = resolveAssetPath("assets/asteroids/asteroid_diffuse.png");
+    if (FileExists(asteroidTexPath.c_str())) {
+        asteroidTex = LoadTexture(asteroidTexPath.c_str());
+        SetTextureWrap(asteroidTex, TEXTURE_WRAP_REPEAT);
+        SetTextureFilter(asteroidTex, TEXTURE_FILTER_BILINEAR);
+    }
+
     Shader instShader = LoadShaderFromMemory(kInstancedVS, kInstancedFS);
     instShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(instShader, "mvp");
     instShader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(instShader, "instanceTransform");
 
     Material normalMat = LoadMaterialDefault();
     normalMat.shader = instShader;
-    normalMat.maps[MATERIAL_MAP_DIFFUSE].color = {135, 165, 200, 255};
+    normalMat.maps[MATERIAL_MAP_DIFFUSE].color = {180, 200, 225, 255};
+    if (asteroidTex.id != 0) {
+        SetMaterialTexture(&normalMat, MATERIAL_MAP_DIFFUSE, asteroidTex);
+    }
 
     Material collideMat = LoadMaterialDefault();
     collideMat.shader = instShader;
-    collideMat.maps[MATERIAL_MAP_DIFFUSE].color = {255, 95, 60, 255};
+    collideMat.maps[MATERIAL_MAP_DIFFUSE].color = {255, 100, 60, 255};
+    if (asteroidTex.id != 0) {
+        SetMaterialTexture(&collideMat, MATERIAL_MAP_DIFFUSE, asteroidTex);
+    }
+
+    // Space nebula skybox + additive radial glow sprite for blasters & thruster
+    Mesh skyMesh = GenMeshSphere(1.0f, 32, 24);
+    Shader skyShader = LoadShaderFromMemory(kSkyboxVS, kSkyboxFS);
+    skyShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(skyShader, "mvp");
+    Material skyMat = LoadMaterialDefault();
+    skyMat.shader = skyShader;
+    Texture2D skyTex{};
+    const std::string skyPath = resolveAssetPath("assets/space/space_skybox.png");
+    if (FileExists(skyPath.c_str())) {
+        skyTex = LoadTexture(skyPath.c_str());
+        SetTextureWrap(skyTex, TEXTURE_WRAP_REPEAT);
+        SetTextureFilter(skyTex, TEXTURE_FILTER_BILINEAR);
+        SetMaterialTexture(&skyMat, MATERIAL_MAP_DIFFUSE, skyTex);
+    }
+
+    Image glowImg = GenImageGradientRadial(64, 64, 0.0f, WHITE, BLANK);
+    Texture2D glowTex = LoadTextureFromImage(glowImg);
+    UnloadImage(glowImg);
+    SetTextureFilter(glowTex, TEXTURE_FILTER_BILINEAR);
 
     // Load Omen starfighter model & 5 selectable skins
     Shader shipShader = LoadShaderFromMemory(kShipVS, kShipFS);
@@ -1229,7 +1526,9 @@ int main() {
             scene = generateScene(simCfg, distMode);
             bolts.clear();
             sparks.clear();
+            empWave.timer = 0.0f;
             resetShip(ship, scene);
+            spawnDataCores(dataCores, scene, simCfg, distMode, std::min(10, 4 + wave), fxRng);
         }
         if (IsKeyPressed(KEY_V)) {
             showWireframes = !showWireframes;
@@ -1246,6 +1545,26 @@ int main() {
         if (IsKeyPressed(KEY_C)) {
             compactHud = !compactHud;
         }
+        if (IsKeyPressed(KEY_L)) {
+            mouseLocked = !mouseLocked;
+            if (mouseLocked) {
+                DisableCursor();
+                skipMouseFrames = 2;
+            } else {
+                EnableCursor();
+            }
+        }
+        if (IsKeyPressed(KEY_G)) {
+            arcadeMode = !arcadeMode;
+            if (!arcadeMode && gameOver) {
+                gameOver = false;
+                ship.shield = 100.0f;
+            }
+            bannerText = arcadeMode ? TextFormat("ARCADE MODE — WAVE %d", wave)
+                                    : "SANDBOX MODE — INVULNERABLE";
+            bannerColor = arcadeMode ? GOLD : SKYBLUE;
+            bannerTimer = 2.0f;
+        }
         if (IsKeyPressed(KEY_K)) {
             activeSkin = (activeSkin + 1) % kShipSkins.size();
             if (hasOmenModel) {
@@ -1261,15 +1580,26 @@ int main() {
             }
         }
         if (IsKeyPressed(KEY_R)) {
+            wave = 1;
+            if (arcadeMode) {
+                simCfg.bodyCount = 3000;
+            }
             scene = generateScene(simCfg, distMode);
             bolts.clear();
             sparks.clear();
+            empWave.timer = 0.0f;
             resetShip(ship, scene);
             ship.hullHits = 0;
             score = 0;
             destroyedCount = 0;
+            coresSalvaged = 0;
             combo = 1;
             comboTimer = 0.0f;
+            gameOver = false;
+            spawnDataCores(dataCores, scene, simCfg, distMode, 5, fxRng);
+            bannerText = arcadeMode ? "WAVE 1: FLY INTO CLUSTERS TO SALVAGE CORES" : "SANDBOX RESET";
+            bannerColor = arcadeMode ? GOLD : SKYBLUE;
+            bannerTimer = 2.4f;
         }
 
         const bool shiftHeld = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
@@ -1285,11 +1615,25 @@ int main() {
             scene = generateScene(simCfg, distMode);
         }
 
+        Vector2 mouseDelta = {0.0f, 0.0f};
+        if (mouseLocked) {
+            if (skipMouseFrames > 0) {
+                --skipMouseFrames;
+                (void)GetMouseDelta();
+            } else {
+                mouseDelta = GetMouseDelta();
+                mouseDelta.x = std::clamp(mouseDelta.x, -120.0f, 120.0f);
+                mouseDelta.y = std::clamp(mouseDelta.y, -120.0f, 120.0f);
+            }
+        }
+
         // Simulation step
-        if (!paused) {
+        if (!paused && !gameOver) {
             stepSimulation(scene, simCfg, dt);
         }
-        updateShip(ship, simCfg.worldBounds, dt);
+        if (!gameOver) {
+            updateShip(ship, simCfg.worldBounds, dt, mouseDelta, mouseLocked && chaseCamera);
+        }
 
         if (comboTimer > 0.0f) {
             comboTimer -= dt;
@@ -1300,9 +1644,16 @@ int main() {
         if (hitMarkerTimer > 0.0f) {
             hitMarkerTimer = std::max(0.0f, hitMarkerTimer - dt);
         }
+        if (bannerTimer > 0.0f) {
+            bannerTimer = std::max(0.0f, bannerTimer - dt);
+        }
+        if (empWave.timer > 0.0f) {
+            empWave.timer = std::max(0.0f, empWave.timer - dt);
+        }
 
         // Fire twin wing-tip plasma bolts (Space or Left Mouse Button)
-        if ((IsKeyDown(KEY_SPACE) || IsMouseButtonDown(MOUSE_BUTTON_LEFT)) &&
+        if (!gameOver &&
+            (IsKeyDown(KEY_SPACE) || IsMouseButtonDown(MOUSE_BUTTON_LEFT)) &&
             ship.fireCooldown <= 0.0f && chaseCamera) {
             const Vector3 fwd = ship.forward();
             const Vector3 right = Vector3Normalize(ship.right());
@@ -1447,7 +1798,114 @@ int main() {
             ++ship.hullHits;
             ship.impactTimer = 0.35f;
             spawnExplosionSparks(sparks, shipPos, fxRng, 10);
+            if (arcadeMode && ship.invulnTimer <= 0.0f && !gameOver) {
+                ship.shield = std::max(0.0f, ship.shield - 20.0f);
+                ship.invulnTimer = 0.75f;
+                if (ship.shield <= 0.0f) {
+                    gameOver = true;
+                }
+            }
         }
+
+        // EMP / Repulsor Shockwave (X or Right Mouse Button) powered by active spatial query
+        if (!gameOver && (IsKeyPressed(KEY_X) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) &&
+            ship.empCooldown <= 0.0f) {
+            ship.empCooldown = 5.5f;
+            empWave.origin = ship.position;
+            empWave.timer = empWave.duration;
+            empWave.queriedBoxes.clear();
+
+            const Vec3 empExt{empWave.maxRadius, empWave.maxRadius, empWave.maxRadius};
+            const AABB empBox{shipPos - empExt, shipPos + empExt};
+            queryActiveRegion(solver, empBox, octree, grid32, grid64, scene.bodies, empCandidates);
+
+            int repelled = 0;
+            for (uint32_t idx : empCandidates) {
+                Body& b = scene.bodies[idx];
+                const Vec3 away = b.position - shipPos;
+                const float dSq = away.lengthSq();
+                if (dSq <= empWave.maxRadius * empWave.maxRadius && dSq > 1e-4f) {
+                    const Vec3 dir = away / std::sqrt(dSq);
+                    b.velocity += dir * 195.0f;
+                    ++repelled;
+                }
+            }
+            if (repelled > 0) {
+                score += std::min(1500, repelled * 10);
+                highScore = std::max(highScore, score);
+            }
+
+            // Capture spatial query boxes to visualize spatial pruning during the pulse
+            if (solver == SolverKind::OctreeMode) {
+                for (const OctreeNode& node : octree.nodes()) {
+                    if (node.isLeaf() && node.entryCount > 0 && node.bounds.intersects(empBox)) {
+                        empWave.queriedBoxes.push_back(node.bounds);
+                        if (empWave.queriedBoxes.size() >= 350) break;
+                    }
+                }
+            } else if (solver == SolverKind::Grid32Mode || solver == SolverKind::Grid64Mode) {
+                const std::size_t res = (solver == SolverKind::Grid32Mode) ? 32 : 64;
+                const Vec3 wSize = simCfg.worldBounds.size();
+                const Vec3 cell{wSize.x / res, wSize.y / res, wSize.z / res};
+                const int minX = std::clamp(static_cast<int>(std::floor((empBox.min.x - simCfg.worldBounds.min.x) / cell.x)), 0, static_cast<int>(res) - 1);
+                const int maxX = std::clamp(static_cast<int>(std::floor((empBox.max.x - simCfg.worldBounds.min.x) / cell.x)), 0, static_cast<int>(res) - 1);
+                const int minY = std::clamp(static_cast<int>(std::floor((empBox.min.y - simCfg.worldBounds.min.y) / cell.y)), 0, static_cast<int>(res) - 1);
+                const int maxY = std::clamp(static_cast<int>(std::floor((empBox.max.y - simCfg.worldBounds.min.y) / cell.y)), 0, static_cast<int>(res) - 1);
+                const int minZ = std::clamp(static_cast<int>(std::floor((empBox.min.z - simCfg.worldBounds.min.z) / cell.z)), 0, static_cast<int>(res) - 1);
+                const int maxZ = std::clamp(static_cast<int>(std::floor((empBox.max.z - simCfg.worldBounds.min.z) / cell.z)), 0, static_cast<int>(res) - 1);
+                for (int iz = minZ; iz <= maxZ && empWave.queriedBoxes.size() < 350; ++iz) {
+                    for (int iy = minY; iy <= maxY && empWave.queriedBoxes.size() < 350; ++iy) {
+                        for (int ix = minX; ix <= maxX && empWave.queriedBoxes.size() < 350; ++ix) {
+                            const Vec3 bMin{simCfg.worldBounds.min.x + ix * cell.x,
+                                            simCfg.worldBounds.min.y + iy * cell.y,
+                                            simCfg.worldBounds.min.z + iz * cell.z};
+                            empWave.queriedBoxes.push_back({bMin, bMin + cell});
+                        }
+                    }
+                }
+            }
+            bannerText = TextFormat("EMP SHOCKWAVE — %d ASTEROIDS REPELLED", repelled);
+            bannerColor = {90, 255, 220, 255};
+            bannerTimer = 1.6f;
+        }
+
+        // Update & collect Salvage Data Cores in Arcade Mode
+        int coresRemaining = 0;
+        if (arcadeMode && !gameOver) {
+            for (DataCore& core : dataCores) {
+                core.spin += dt * 1.8f;
+                if (core.collected) {
+                    continue;
+                }
+                const float collectR = ship.radius + core.radius + 3.0f;
+                if (Vec3::distanceSq(shipPos, core.position) <= collectR * collectR) {
+                    core.collected = true;
+                    ++coresSalvaged;
+                    score += 500 * wave;
+                    ship.shield = std::min(100.0f, ship.shield + 20.0f);
+                    spawnExplosionSparks(sparks, core.position, fxRng, 22);
+                    bannerText = TextFormat("DATA CORE SALVAGED! +%d  (+20%% SHIELD)", 500 * wave);
+                    bannerColor = GOLD;
+                    bannerTimer = 1.8f;
+                } else {
+                    ++coresRemaining;
+                }
+            }
+
+            if (coresRemaining == 0 && !dataCores.empty()) {
+                ++wave;
+                ship.shield = std::min(100.0f, ship.shield + 35.0f);
+                simCfg.bodyCount = std::min<std::size_t>(18000, 3000 + static_cast<std::size_t>(wave - 1) * 2500);
+                scene = generateScene(simCfg, distMode);
+                const int nextCores = std::min(10, 4 + wave);
+                spawnDataCores(dataCores, scene, simCfg, distMode, nextCores, fxRng);
+                coresRemaining = nextCores;
+                bannerText = TextFormat("WAVE %d — %zu ASTEROIDS IN SECTOR!", wave, simCfg.bodyCount);
+                bannerColor = {90, 245, 255, 255};
+                bannerTimer = 2.8f;
+            }
+        }
+        highScore = std::max(highScore, score);
 
         // Forward target lock query (180 units ahead of ship)
         int lockedIdx = -1;
@@ -1485,7 +1943,7 @@ int main() {
         collideTransforms.clear();
         normalTransforms.reserve(scene.bodies.size());
         for (std::size_t i = 0; i < scene.bodies.size(); ++i) {
-            const Matrix m = bodyToTransform(scene.bodies[i]);
+            const Matrix m = bodyToTransform(scene.bodies[i], rockRotTable);
             if (collidingFlags[i]) {
                 collideTransforms.push_back(m);
             } else {
@@ -1498,12 +1956,26 @@ int main() {
         camera.fovy += (targetFov - camera.fovy) * std::min(1.0f, 6.0f * dt);
 
         if (chaseCamera) {
-            const Vector3 fwd = ship.forward();
-            camera.position = Vector3Add(ship.position, Vector3Add(Vector3Scale(fwd, -48.0f), {0.0f, 15.0f, 0.0f}));
+            const Vector3 fwd = Vector3Normalize(ship.forward());
+            const Vector3 baseLeft = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, fwd));
+            const Vector3 baseUp = Vector3CrossProduct(fwd, baseLeft);
+            camera.position = Vector3Add(
+                ship.position,
+                Vector3Add(Vector3Scale(fwd, -48.0f), Vector3Scale(baseUp, 14.0f)));
             camera.target = Vector3Add(ship.position, Vector3Scale(fwd, 55.0f));
         } else {
-            orbitAngle += dt * 0.14f;
-            camera.position = {std::cos(orbitAngle) * 1450.0f, 520.0f, std::sin(orbitAngle) * 1450.0f};
+            if (mouseLocked) {
+                orbitAngle += mouseDelta.x * 0.004f;
+                orbitElevation = std::clamp(orbitElevation + mouseDelta.y * 0.004f, -1.15f, 1.15f);
+            } else {
+                orbitAngle += dt * 0.14f;
+            }
+            const float ce = std::cos(orbitElevation);
+            camera.position = {
+                std::cos(orbitAngle) * ce * 1500.0f,
+                std::sin(orbitElevation) * 1500.0f,
+                std::sin(orbitAngle) * ce * 1500.0f,
+            };
             camera.target = {0.0f, 0.0f, 0.0f};
         }
 
@@ -1513,8 +1985,19 @@ int main() {
 
         BeginMode3D(camera);
 
+        if (skyTex.id != 0) {
+            rlDisableDepthMask();
+            rlDisableBackfaceCulling();
+            const Matrix skyXform = MatrixMultiply(
+                MatrixScale(150.0f, 150.0f, 150.0f),
+                MatrixTranslate(camera.position.x, camera.position.y, camera.position.z));
+            DrawMesh(skyMesh, skyMat, skyXform);
+            rlEnableBackfaceCulling();
+            rlEnableDepthMask();
+        }
+
         for (const Vector3& s : stars) {
-            DrawPoint3D(s, {180, 195, 225, 200});
+            DrawPoint3D(s, {180, 195, 225, 130});
         }
 
         if (!normalTransforms.empty()) {
@@ -1526,23 +2009,56 @@ int main() {
                               static_cast<int>(collideTransforms.size()));
         }
 
-        // Draw plasma bolts
-        for (const BlasterBolt& bolt : bolts) {
-            const Vector3 tail = toRayVec(bolt.prevPos);
-            const Vector3 head = toRayVec(bolt.pos);
-            DrawCylinderEx(tail, head, 0.9f, 0.9f, 6, {90, 245, 255, 255});
-            DrawSphere(head, 1.35f, WHITE);
+        // Draw additive-glowing plasma bolts & sparks
+        if (!bolts.empty() || !sparks.empty()) {
+            BeginBlendMode(BLEND_ADDITIVE);
+            for (const BlasterBolt& bolt : bolts) {
+                const Vector3 tail = toRayVec(bolt.prevPos);
+                const Vector3 head = toRayVec(bolt.pos);
+                DrawCylinderEx(tail, head, 1.55f, 1.55f, 6, {45, 195, 255, 185});
+                DrawCylinderEx(tail, head, 0.65f, 0.65f, 6, {225, 252, 255, 255});
+                DrawBillboard(camera, glowTex, head, 8.5f, {90, 235, 255, 225});
+            }
+            for (const SparkParticle& sp : sparks) {
+                const float alpha = std::clamp(sp.life / sp.maxLife, 0.0f, 1.0f);
+                Color c = sp.color;
+                c.a = static_cast<unsigned char>(alpha * 255.0f);
+                DrawBillboard(camera, glowTex, sp.pos, 4.5f * alpha + 1.0f, c);
+            }
+            EndBlendMode();
         }
 
-        // Draw explosion sparks
-        for (const SparkParticle& sp : sparks) {
-            const float alpha = std::clamp(sp.life / sp.maxLife, 0.0f, 1.0f);
-            Color c = sp.color;
-            c.a = static_cast<unsigned char>(alpha * 255.0f);
-            DrawCube(sp.pos, 1.6f * alpha, 1.6f * alpha, 1.6f * alpha, c);
+        drawShipModel(ship, &omenModel, hasOmenModel, camera, glowTex);
+
+        // Draw Salvage Data Cores in Arcade Mode
+        if (arcadeMode) {
+            for (const DataCore& core : dataCores) {
+                if (core.collected) {
+                    continue;
+                }
+                const Vector3 cPos = toRayVec(core.position);
+                DrawSphereEx(cPos, 5.2f, 4, 2, GOLD);
+                DrawSphereWires(cPos, 9.0f + std::sin(core.spin * 2.0f) * 1.2f, 4, 4, {90, 245, 255, 210});
+                DrawLine3D({cPos.x, cPos.y - 36.0f, cPos.z}, {cPos.x, cPos.y + 36.0f, cPos.z}, {255, 215, 70, 120});
+                BeginBlendMode(BLEND_ADDITIVE);
+                DrawBillboard(camera, glowTex, cPos, 28.0f, {255, 215, 80, 175});
+                EndBlendMode();
+            }
         }
 
-        drawShipModel(ship, &omenModel, hasOmenModel);
+        // Draw EMP shockwave & queried spatial boxes
+        if (empWave.timer > 0.0f) {
+            const float progress = 1.0f - (empWave.timer / empWave.duration);
+            const float curR = 12.0f + progress * empWave.maxRadius;
+            const unsigned char alpha = static_cast<unsigned char>((1.0f - progress) * 230.0f);
+            DrawSphereWires(empWave.origin, curR, 8, 12, {90, 255, 225, alpha});
+            BeginBlendMode(BLEND_ADDITIVE);
+            DrawBillboard(camera, glowTex, empWave.origin, curR * 1.1f, {70, 220, 255, static_cast<unsigned char>(alpha / 2)});
+            EndBlendMode();
+            for (const AABB& box : empWave.queriedBoxes) {
+                drawWireBox(box, {90, 255, 225, static_cast<unsigned char>(alpha * 0.7f)});
+            }
+        }
 
         if (lockedIdx >= 0) {
             drawWireBox(scene.bodies[static_cast<std::size_t>(lockedIdx)].bounds(), {90, 255, 170, 230});
@@ -1573,22 +2089,36 @@ int main() {
         if (chaseCamera) {
             drawAttitudeAndReticle(ship, camera, scene.bodies, collidingFlags, lockedIdx, hitMarkerTimer);
         }
+        if (arcadeMode) {
+            drawCoreWaypoints(ship, camera, dataCores, w, h);
+        }
 
-        drawCompassTape(ship, scene, distMode, w, chaseCamera, paused);
-        drawCombatPanel(w, score, destroyedCount, combo, comboTimer, ship.fireCooldown, bolts.size());
-        drawProximityRadar(ship, scene, distMode, shipNearby, collidingFlags, lockedIdx, w, h);
+        drawCompassTape(ship, scene, distMode, w, chaseCamera, paused,
+                        arcadeMode, wave, coresRemaining, static_cast<int>(dataCores.size()));
+        drawCombatPanel(w, score, highScore, destroyedCount, combo, comboTimer,
+                        ship.fireCooldown, ship.empCooldown, bolts.size());
+        drawProximityRadar(ship, scene, dataCores, arcadeMode, distMode,
+                           shipNearby, collidingFlags, lockedIdx, w, h);
 
         if (!compactHud) {
             drawSolverPanel(solver, distMode, simCfg.bodyCount, buildMs, queryMs, stats, pairs.size(),
                             chaseCamera, showWireframes, highlightCollisions, paused);
-            drawShipTelemetryPanel(ship, simCfg.worldBounds, nearestHazardDist, boosting, activeSkin, h);
+            drawShipTelemetryPanel(ship, simCfg.worldBounds, nearestHazardDist, boosting,
+                                   arcadeMode, activeSkin, h);
             drawControlsBar(w, h);
         } else {
             drawHudFrame(16, 16, 210, 32, solverColor(solver), 185);
             DrawText(TextFormat("FPS %d  |  [C] Full HUD", GetFPS()), 26, 24, 15, LIGHTGRAY);
         }
 
-        if (ship.impactTimer > 0.0f) {
+        if (bannerTimer > 0.0f && !gameOver) {
+            const int bw = MeasureText(bannerText.c_str(), 18);
+            const int by = chaseCamera ? 124 : 144;
+            drawHudFrame(w / 2 - bw / 2 - 18, by - 8, bw + 36, 34, bannerColor, 215);
+            DrawText(bannerText.c_str(), w / 2 - bw / 2, by, 18, bannerColor);
+        }
+
+        if (ship.impactTimer > 0.0f && !gameOver) {
             const float alphaFrac = std::clamp(ship.impactTimer / 0.35f, 0.0f, 1.0f);
             const unsigned char edgeAlpha = static_cast<unsigned char>(175.0f * alphaFrac);
             DrawRectangleLinesEx({0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)},
@@ -1602,9 +2132,41 @@ int main() {
             DrawText(impactMsg, w / 2 - iw / 2, iy, 22, RED);
         }
 
+        if (gameOver) {
+            DrawRectangle(0, 0, w, h, {4, 6, 14, 185});
+            const int mw = 480;
+            const int mh = 250;
+            const int mx = w / 2 - mw / 2;
+            const int my = h / 2 - mh / 2;
+            drawHudFrame(mx, my, mw, mh, RED, 235);
+            const char* title = "HULL BREACHED — GAME OVER";
+            DrawText(title, w / 2 - MeasureText(title, 26) / 2, my + 24, 26, RED);
+            DrawText(TextFormat("Final Score: %d   (Best: %d)", score, highScore), mx + 44, my + 78, 20, GOLD);
+            DrawText(TextFormat("Wave Reached: %d   |   Cores Salvaged: %d", wave, coresSalvaged),
+                     mx + 44, my + 114, 18, SKYBLUE);
+            DrawText(TextFormat("Asteroids Blasted: %d", destroyedCount), mx + 44, my + 144, 18, RAYWHITE);
+            DrawText("[R] Restart Mission     |     [G] Switch to Sandbox Mode",
+                     mx + 36, my + 198, 16, Color{140, 245, 195, 255});
+        }
+
         EndDrawing();
     }
 
+    UnloadTexture(glowTex);
+    if (skyTex.id != 0) {
+        UnloadTexture(skyTex);
+    }
+    UnloadMaterial(skyMat);
+    UnloadShader(skyShader);
+    UnloadMesh(skyMesh);
+    if (asteroidTex.id != 0) {
+        UnloadTexture(asteroidTex);
+    }
+    if (hasAsteroidModel) {
+        UnloadModel(asteroidModel);
+    } else {
+        UnloadMesh(rockMesh);
+    }
     if (hasOmenModel) {
         UnloadModel(omenModel);
     }
@@ -1617,7 +2179,6 @@ int main() {
     UnloadMaterial(normalMat);
     UnloadMaterial(collideMat);
     UnloadShader(instShader);
-    UnloadMesh(rockMesh);
     CloseWindow();
     return 0;
 }

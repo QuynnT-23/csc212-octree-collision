@@ -35,6 +35,9 @@ make clean         # Remove build artifacts
 - `H`: Toggle collision highlighting
 - `F`: Toggle `Chase Ship` vs. `Sector Orbit` camera
 - `C`: Toggle full vs. compact tactical cockpit HUD
+- `G`: Toggle `Arcade Mode` (Salvage Cores, Shields, Waves, Game Over) vs. `Sandbox Mode` (invulnerable)
 - `K` or `1`–`5`: Cycle/select Omen ship skin (`Blue`, `Orange`, `Green`, `Purple`, `Red`)
 - `Space` / `Left Click`: Fire twin wing-tip plasma blasters (swept `queryAABB` hit detection + target lock)
+- `X` / `Right Click`: Fire EMP Repulsor Shockwave (queries & repels nearby asteroids, highlights queried octants/cells)
+- `Mouse`: Pitch & steer ship (or orbit camera in Sector Orbit view); `L`: Toggle mouse cursor lock
 - `W`/`S`, `A`/`D`, `Up`/`Down`, `Q`/`E`, `Shift`: Fly ship (`R` reset, `P` pause)
