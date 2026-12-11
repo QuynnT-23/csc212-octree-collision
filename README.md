@@ -41,3 +41,16 @@ make clean         # Remove build artifacts
 - `X` / `Right Click`: Fire EMP Repulsor Shockwave (queries & repels nearby asteroids, highlights queried octants/cells)
 - `Mouse`: Pitch & steer ship (or orbit camera in Sector Orbit view); `L`: Toggle mouse cursor lock
 - `W`/`S`, `A`/`D`, `Up`/`Down`, `Q`/`E`, `Shift`: Fly ship (`R` reset, `P` pause)
+- `Space` / Left Click: Fire twin wing-tip plasma bolts (`X` / Right Click: EMP shockwave)
+- `L`: Toggle direct mouse-flight lock (`K` / `1`-`5`: cycle Omen starfighter skins, `G`: Arcade/Sandbox mode)
+
+### Rendering Notes
+- Rocks, ship, planets and aliens share a lit shader with distance fog toward the deep-space haze colour, a soft fresnel rim light, and a molten glow (instead of a flat red fill) for colliding asteroids.
+- Octree / grid wireframes fade with distance using the same fog curve, so near octants stay readable without far-field clutter.
+- The chase camera eases its heading toward the ship's (no positional lag) and pulls back slightly with speed.
+- Textures use mipmaps with trilinear + 8x anisotropic filtering; the HUD uses `assets/fonts/anonymous_pro_bold.ttf` (SIL OFL) and the window renders at full Retina resolution.
+
+### Arcade Features & Custom Skins
+- **Salvage Planets**: Collect spinning 3D textured planets (`assets/planets/planet_terran.png`, `planet_gas_giant.png`, `planet_ice.png`) hidden inside asteroid clusters to advance waves and recharge shields.
+- **Wave 3+ Alien Interceptors**: Starting on Wave 3, hostile NPC alien ships spawn (scaling with wave number and score), steer around asteroids using the active CSC 212 spatial query, and fire plasma bolts at the player.
+- **Custom Alien Skin Hook**: Drop your own `assets/alien/alien.obj` and `assets/alien/alien_skin.png` into `assets/alien/` to replace the procedural saucer-interceptor fallback automatically.
