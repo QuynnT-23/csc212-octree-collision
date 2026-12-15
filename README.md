@@ -52,5 +52,9 @@ make clean         # Remove build artifacts
 
 ### Arcade Features & Custom Skins
 - **Salvage Planets**: Collect spinning 3D textured planets (`assets/planets/planet_terran.png`, `planet_gas_giant.png`, `planet_ice.png`) hidden inside asteroid clusters to advance waves and recharge shields.
-- **Wave 3+ Alien Interceptors**: Starting on Wave 3, hostile NPC alien ships spawn (scaling with wave number and score), steer around asteroids using the active CSC 212 spatial query, and fire plasma bolts at the player.
+- **Wave 3+ Alien Interceptors**: Starting on Wave 3, hostile NPC alien UFOs (`assets/alien/blue_ufo.glb`) spawn (scaling with wave number and score), steer around asteroids using the active CSC 212 spatial query, and fire plasma bolts at the player.
+- **Wave 5+ Alien Mothership Boss**: Starting on Wave 5, an Alien Mothership boss (`assets/boss/mothership.glb`) enters the sector with pulsing reactor trims, twin heavy plasma batteries, a Phase II (`< 65%` HP) 5-bolt spread attack + interceptor escorts, and asteroid-parting spatial queries. Must be destroyed alongside salvaging all planets to clear the wave.
 - **Custom Alien Skin Hook**: Drop your own `assets/alien/alien.obj` and `assets/alien/alien_skin.png` into `assets/alien/` to replace the procedural saucer-interceptor fallback automatically.
+
+### Asset Credits
+- **Alien Mothership (`assets/boss/mothership.glb`)**: *"Cool Alien Spaceship by Jungle Jim"* (<https://skfb.ly/pMSJX>) by Jungle Jim, licensed under **Creative Commons Attribution 4.0** (<http://creativecommons.org/licenses/by/4.0/>). Textures downscaled for real-time rendering.

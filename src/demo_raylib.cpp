@@ -253,6 +253,149 @@ void main()
 }
 )";
 
+const char* kPlanetFS = R"(
+#version 330
+in vec2 fragTexCoord;
+in vec3 fragNormal;
+in vec3 fragWorldPos;
+
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+uniform vec3 viewPos;
+uniform vec3 fogColor;
+uniform float fogDensity;
+uniform float uTime;
+uniform vec3 rimColor;
+
+out vec4 finalColor;
+
+void main()
+{
+    vec2 driftUV = vec2(
+        fragTexCoord.x + uTime * 0.008,
+        fragTexCoord.y + sin(fragTexCoord.x * 6.28318 + uTime * 0.45) * 0.004
+    );
+    vec4 texel = texture(texture0, driftUV) * colDiffuse;
+    vec3 n = normalize(fragNormal);
+    vec3 v = normalize(viewPos - fragWorldPos);
+    vec3 sunDir = normalize(vec3(0.55, 0.75, 0.40));
+    float diff = max(dot(n, sunDir), 0.0);
+    float fill = max(dot(n, -sunDir), 0.0);
+    float fresnel = pow(1.0 - max(dot(n, v), 0.0), 2.4);
+
+    vec3 lit = texel.rgb * (vec3(0.18, 0.22, 0.30) +
+                            vec3(1.00, 0.96, 0.88) * diff * 0.95 +
+                            vec3(0.28, 0.42, 0.68) * fill * 0.38);
+    float sunWrap = clamp(dot(n, sunDir) * 0.5 + 0.55, 0.25, 1.0);
+    float pulse = 0.90 + 0.10 * sin(uTime * 2.2 + fragWorldPos.y * 0.2);
+    lit += rimColor * fresnel * sunWrap * pulse * 1.15;
+
+    float d = length(viewPos - fragWorldPos);
+    float fog = 1.0 - exp(-pow(d * fogDensity, 2.0));
+    finalColor = vec4(mix(lit, fogColor, clamp(fog, 0.0, 1.0)), texel.a);
+}
+)";
+
+const char* kRingFS = R"(
+#version 330
+in vec2 fragTexCoord;
+in vec3 fragNormal;
+in vec3 fragWorldPos;
+
+uniform vec4 colDiffuse;
+uniform vec3 viewPos;
+uniform vec3 fogColor;
+uniform float fogDensity;
+uniform float uTime;
+
+out vec4 finalColor;
+
+void main()
+{
+    float r = clamp(fragTexCoord.y, 0.0, 1.0);
+    float edgeFade = smoothstep(0.0, 0.14, r) * (1.0 - smoothstep(0.78, 1.0, r));
+    float bands = 0.55 + 0.45 * sin(r * 28.0 - uTime * 0.35);
+    float shimmer = 0.88 + 0.12 * sin(fragTexCoord.x * 18.849 + uTime * 1.1);
+    float alpha = edgeFade * bands * shimmer * colDiffuse.a;
+
+    float d = length(viewPos - fragWorldPos);
+    float fog = 1.0 - exp(-pow(d * fogDensity, 2.0));
+    vec3 col = mix(colDiffuse.rgb * (0.75 + 0.45 * bands), fogColor, clamp(fog, 0.0, 1.0));
+    finalColor = vec4(col, alpha);
+}
+)";
+
+const char* kBossGlowFS = R"(
+#version 330
+in vec2 fragTexCoord;
+in vec3 fragNormal;
+in vec3 fragWorldPos;
+
+uniform vec4 colDiffuse;
+uniform vec3 viewPos;
+uniform vec3 fogColor;
+uniform float fogDensity;
+uniform float uTime;
+
+out vec4 finalColor;
+
+void main()
+{
+    float pulse = 0.84 + 0.16 * sin(uTime * 3.8 + fragWorldPos.x * 0.12 + fragWorldPos.z * 0.12);
+    vec3 glowCol = colDiffuse.rgb * (1.25 * pulse);
+    float d = length(viewPos - fragWorldPos);
+    float fog = 1.0 - exp(-pow(d * fogDensity, 2.0));
+    finalColor = vec4(mix(glowCol, fogColor, clamp(fog, 0.0, 1.0)), colDiffuse.a);
+}
+)";
+
+const char* kAlienFS = R"(
+#version 330
+in vec2 fragTexCoord;
+in vec3 fragNormal;
+in vec3 fragWorldPos;
+
+uniform sampler2D texture0;
+uniform sampler2D emissiveTex;
+uniform vec4 colDiffuse;
+uniform vec3 viewPos;
+uniform vec3 fogColor;
+uniform float fogDensity;
+uniform float uTime;
+uniform float hasEmissive;
+
+out vec4 finalColor;
+
+void main()
+{
+    vec4 texel = texture(texture0, fragTexCoord) * colDiffuse;
+    vec3 n = normalize(fragNormal);
+    vec3 v = normalize(viewPos - fragWorldPos);
+    vec3 sunDir = normalize(vec3(0.55, 0.75, 0.40));
+    float diff = max(dot(n, sunDir), 0.0);
+    float fill = max(dot(n, -sunDir), 0.0);
+    vec3 h = normalize(sunDir + v);
+    float spec = pow(max(dot(n, h), 0.0), 56.0);
+    float rim = pow(1.0 - max(dot(n, v), 0.0), 2.8);
+
+    vec3 lit = texel.rgb * (vec3(0.24, 0.28, 0.36) +
+                            vec3(1.00, 0.96, 0.88) * diff * 0.95 +
+                            vec3(0.32, 0.46, 0.72) * fill * 0.48);
+    lit += vec3(0.85, 0.97, 1.00) * spec * 0.55;
+    lit += vec3(0.25, 0.85, 1.00) * rim * 0.45;
+
+    if (hasEmissive > 0.5) {
+        float pulse = 0.86 + 0.14 * sin(uTime * 5.0 + fragWorldPos.x * 0.25);
+        vec3 em = texture(emissiveTex, fragTexCoord).rgb;
+        lit += em * (1.45 * pulse);
+    }
+
+    float d = length(viewPos - fragWorldPos);
+    float fog = 1.0 - exp(-pow(d * fogDensity, 2.0));
+    finalColor = vec4(mix(lit, fogColor, clamp(fog, 0.0, 1.0)), texel.a);
+}
+)";
+
 struct ShipSkinInfo {
     const char* name;
     const char* path;
@@ -281,12 +424,19 @@ std::string resolveAssetPath(const char* relPath) {
 // Mipmaps + trilinear/anisotropic filtering: removes the shimmer/sparkle on distant
 // rocks and the ship hull when textures are minified.
 void smoothTexture(Texture2D& tex) {
-    if (tex.id == 0) {
+    if (tex.id <= 1) {
         return;
     }
     GenTextureMipmaps(&tex);
     SetTextureFilter(tex, TEXTURE_FILTER_TRILINEAR);
     SetTextureFilter(tex, TEXTURE_FILTER_ANISOTROPIC_8X);
+}
+
+// Frees only the material's own map array. UnloadMaterial() would also free its shader and
+// textures, which are shared between materials here and are unloaded separately at shutdown.
+void releaseMaterial(Material& material) {
+    MemFree(material.maps);
+    material.maps = nullptr;
 }
 
 void applyShipSkin(Model& model, const std::array<Texture2D, 5>& textures, std::size_t skinIdx) {
@@ -306,10 +456,12 @@ struct PlayerShip {
     float yaw = 0.0f;    // radians, 0 points toward +Z
     float pitch = 0.0f;  // radians
     float bank = 0.0f;   // visual wing roll
+    float turnRateSmooth = 0.0f;
     float radius = 7.5f;
     float shield = 100.0f;
     float invulnTimer = 0.0f;
     float impactTimer = 0.0f;
+    float muzzleFlashTimer = 0.0f;
     float fireCooldown = 0.0f;
     float empCooldown = 0.0f;
     int hullHits = 0;
@@ -358,6 +510,7 @@ struct AlienShip {
     Vec3 velocity;
     float yaw = 0.0f;
     float pitch = 0.0f;
+    float bank = 0.0f;
     float radius = 7.5f;
     int hp = 3;
     int maxHp = 3;
@@ -368,6 +521,9 @@ struct AlienShip {
     float preferredDist = 140.0f;
     float speedMult = 1.0f;
     bool alive = true;
+    std::array<Vector3, 10> trail{};
+    int trailCount = 0;
+    float trailTimer = 0.0f;
 
     Vector3 forward() const {
         const float cp = std::cos(pitch);
@@ -375,12 +531,105 @@ struct AlienShip {
     }
 };
 
+struct ShockRing {
+    Vector3 pos;
+    Vector3 axis;
+    float angleDeg = 0.0f;
+    float radius = 2.0f;
+    float maxRadius = 28.0f;
+    float life = 0.35f;
+    float maxLife = 0.35f;
+    Color color{120, 235, 255, 255};
+};
+
+struct ShipTrailSample {
+    Vector3 leftWing;
+    Vector3 rightWing;
+    Vector3 engine;
+};
+
+Mesh createRingMesh(float innerR, float outerR, int segments) {
+    Mesh mesh{};
+    const int vCount = (segments + 1) * 2;
+    const int tCount = segments * 2;
+    mesh.vertexCount = vCount;
+    mesh.triangleCount = tCount;
+    mesh.vertices = static_cast<float*>(RL_MALLOC(static_cast<std::size_t>(vCount) * 3 * sizeof(float)));
+    mesh.texcoords = static_cast<float*>(RL_MALLOC(static_cast<std::size_t>(vCount) * 2 * sizeof(float)));
+    mesh.normals = static_cast<float*>(RL_MALLOC(static_cast<std::size_t>(vCount) * 3 * sizeof(float)));
+    mesh.indices = static_cast<unsigned short*>(RL_MALLOC(static_cast<std::size_t>(tCount) * 3 * sizeof(unsigned short)));
+
+    for (int i = 0; i <= segments; ++i) {
+        const float u = static_cast<float>(i) / static_cast<float>(segments);
+        const float a = u * 6.2831853f;
+        const float ca = std::cos(a);
+        const float sa = std::sin(a);
+
+        const int v0 = i * 2;
+        mesh.vertices[v0 * 3 + 0] = ca * innerR;
+        mesh.vertices[v0 * 3 + 1] = 0.0f;
+        mesh.vertices[v0 * 3 + 2] = sa * innerR;
+        mesh.normals[v0 * 3 + 0] = 0.0f;
+        mesh.normals[v0 * 3 + 1] = 1.0f;
+        mesh.normals[v0 * 3 + 2] = 0.0f;
+        mesh.texcoords[v0 * 2 + 0] = u;
+        mesh.texcoords[v0 * 2 + 1] = 0.0f;
+
+        const int v1 = i * 2 + 1;
+        mesh.vertices[v1 * 3 + 0] = ca * outerR;
+        mesh.vertices[v1 * 3 + 1] = 0.0f;
+        mesh.vertices[v1 * 3 + 2] = sa * outerR;
+        mesh.normals[v1 * 3 + 0] = 0.0f;
+        mesh.normals[v1 * 3 + 1] = 1.0f;
+        mesh.normals[v1 * 3 + 2] = 0.0f;
+        mesh.texcoords[v1 * 2 + 0] = u;
+        mesh.texcoords[v1 * 2 + 1] = 1.0f;
+    }
+
+    for (int i = 0; i < segments; ++i) {
+        const unsigned short b = static_cast<unsigned short>(i * 2);
+        const std::size_t k = static_cast<std::size_t>(i) * 6;
+        mesh.indices[k + 0] = b;
+        mesh.indices[k + 1] = static_cast<unsigned short>(b + 1);
+        mesh.indices[k + 2] = static_cast<unsigned short>(b + 2);
+        mesh.indices[k + 3] = static_cast<unsigned short>(b + 1);
+        mesh.indices[k + 4] = static_cast<unsigned short>(b + 3);
+        mesh.indices[k + 5] = static_cast<unsigned short>(b + 2);
+    }
+
+    UploadMesh(&mesh, false);
+    return mesh;
+}
+
 struct AlienBolt {
     Vec3 prevPos;
     Vec3 pos;
     Vec3 vel;
     float life = 0.0f;
     float radius = 2.0f;
+};
+
+struct AlienBoss {
+    Vec3 position;
+    Vec3 velocity;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    float bank = 0.0f;
+    float radius = 36.0f;
+    int hp = 55;
+    int maxHp = 55;
+    float fireCooldown = 2.0f;
+    float volleyCooldown = 6.5f;
+    float summonCooldown = 9.0f;
+    float hitFlash = 0.0f;
+    float orbitPhase = 0.0f;
+    bool active = false;
+    bool warnedWaveClear = false;
+
+    Vector3 forward() const {
+        const float cp = std::cos(pitch);
+        return {std::sin(yaw) * cp, std::sin(pitch), std::cos(yaw) * cp};
+    }
 };
 
 struct EmpWave {
@@ -575,36 +824,78 @@ void spawnAlienSquadron(std::vector<AlienShip>& aliens,
             std::clamp(center.z + std::sin(sectorAngle) * spawnR, minB.z + 70.0f, maxB.z - 70.0f),
         };
         const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
-        aliens.push_back({
-            pos,
-            {0.0f, 0.0f, 0.0f},
-            0.0f,
-            0.0f,
-            7.5f,
-            hp,
-            hp,
-            cdDist(rng),
-            0.0f,
-            sign,
-            sectorAngle,
-            prefDistRange(rng),
-            speedRange(rng),
-            true,
-        });
+        AlienShip alien;
+        alien.position = pos;
+        alien.velocity = {0.0f, 0.0f, 0.0f};
+        alien.radius = 7.5f;
+        alien.hp = hp;
+        alien.maxHp = hp;
+        alien.fireCooldown = cdDist(rng);
+        alien.strafeSign = sign;
+        alien.orbitPhase = sectorAngle;
+        alien.preferredDist = prefDistRange(rng);
+        alien.speedMult = speedRange(rng);
+        alien.alive = true;
+        aliens.push_back(alien);
     }
 }
 
 void drawAlienShipModel(const AlienShip& alien,
                         Model* alienModel,
                         bool hasAlienModel,
+                        bool isAlienUfoGlb,
                         const Camera3D& camera,
-                        const Texture2D& glowTex) {
+                        const Texture2D& glowTex,
+                        float animTime) {
     const Vector3 fwd = Vector3Normalize(alien.forward());
-    const Vector3 left = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, fwd));
+    const Vector3 baseLeft = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, fwd));
+    const Vector3 baseUp = Vector3CrossProduct(fwd, baseLeft);
+    const float cb = std::cos(alien.bank);
+    const float sb = std::sin(alien.bank);
+    const Vector3 left = Vector3Add(Vector3Scale(baseLeft, cb), Vector3Scale(baseUp, sb));
     const Vector3 up = Vector3CrossProduct(fwd, left);
     const Vector3 pos = toRayVec(alien.position);
 
+    const float pulse = 0.86f + 0.14f * std::sin(animTime * 8.0f + alien.orbitPhase);
+
+    if (alien.trailCount > 1) {
+        BeginBlendMode(BLEND_ADDITIVE);
+        for (int t = 1; t < alien.trailCount; ++t) {
+            const float frac = static_cast<float>(t) / static_cast<float>(alien.trailCount - 1);
+            const unsigned char a = static_cast<unsigned char>(135.0f * frac * frac);
+            DrawCylinderEx(alien.trail[static_cast<std::size_t>(t - 1)],
+                           alien.trail[static_cast<std::size_t>(t)],
+                           0.25f + 0.85f * frac, 0.35f + 0.95f * frac, 5, {255, 65, 160, a});
+        }
+        EndBlendMode();
+    }
+
     if (hasAlienModel && alienModel != nullptr) {
+        if (isAlienUfoGlb) {
+            constexpr float kUfoScale = 18.0f;  // ~17.5u diameter saucer matching 7.5u collision radius
+            Matrix orient = MatrixIdentity();
+            orient.m0 = left.x * kUfoScale;
+            orient.m1 = left.y * kUfoScale;
+            orient.m2 = left.z * kUfoScale;
+            orient.m4 = up.x * kUfoScale;
+            orient.m5 = up.y * kUfoScale;
+            orient.m6 = up.z * kUfoScale;
+            orient.m8 = fwd.x * kUfoScale;
+            orient.m9 = fwd.y * kUfoScale;
+            orient.m10 = fwd.z * kUfoScale;
+            const Matrix spinCenter = MatrixMultiply(MatrixTranslate(0.0f, -0.192f, 0.0f),
+                                                     MatrixRotateY(animTime * 1.75f + alien.orbitPhase));
+            alienModel->transform = MatrixMultiply(spinCenter, orient);
+            const Color tint = (alien.hitFlash > 0.0f) ? Color{255, 160, 180, 255} : WHITE;
+            DrawModel(*alienModel, pos, 1.0f, tint);
+            BeginBlendMode(BLEND_ADDITIVE);
+            DrawBillboard(camera, glowTex, Vector3Subtract(pos, Vector3Scale(up, 1.8f)),
+                          12.0f * pulse, {80, 240, 255, 180});
+            DrawBillboard(camera, glowTex, Vector3Add(pos, Vector3Scale(fwd, -7.0f)),
+                          8.5f * pulse, {255, 65, 150, 185});
+            EndBlendMode();
+            return;
+        }
         constexpr float kAlienScale = 1.3f;
         Matrix xform = MatrixIdentity();
         xform.m0 = left.x * kAlienScale;
@@ -619,6 +910,10 @@ void drawAlienShipModel(const AlienShip& alien,
         alienModel->transform = xform;
         const Color tint = (alien.hitFlash > 0.0f) ? WHITE : Color{255, 225, 240, 255};
         DrawModel(*alienModel, pos, 1.0f, tint);
+        BeginBlendMode(BLEND_ADDITIVE);
+        DrawBillboard(camera, glowTex, Vector3Add(pos, Vector3Scale(fwd, -5.5f)),
+                      9.0f * pulse, {255, 65, 150, 210});
+        EndBlendMode();
         return;
     }
 
@@ -627,8 +922,9 @@ void drawAlienShipModel(const AlienShip& alien,
     const Color wingCol = (alien.hitFlash > 0.0f) ? ORANGE : Color{210, 45, 95, 255};
     const Color domeCol = {85, 255, 135, 255};
 
-    DrawCylinderEx({pos.x, pos.y - 1.5f, pos.z}, {pos.x, pos.y + 1.5f, pos.z}, 7.2f, 5.4f, 10, hullCol);
-    DrawSphere({pos.x + up.x * 2.2f, pos.y + up.y * 2.2f, pos.z + up.z * 2.2f}, 2.8f, domeCol);
+    DrawCylinderEx(Vector3Subtract(pos, Vector3Scale(up, 1.5f)),
+                   Vector3Add(pos, Vector3Scale(up, 1.5f)), 7.2f, 5.4f, 10, hullCol);
+    DrawSphere(Vector3Add(pos, Vector3Scale(up, 2.2f)), 2.8f * pulse, domeCol);
 
     const Vector3 nose = Vector3Add(pos, Vector3Scale(fwd, 9.5f));
     const Vector3 tail = Vector3Add(pos, Vector3Scale(fwd, -6.5f));
@@ -638,7 +934,105 @@ void drawAlienShipModel(const AlienShip& alien,
     DrawTriangle3D(nose, rTip, lTip, wingCol);
 
     BeginBlendMode(BLEND_ADDITIVE);
-    DrawBillboard(camera, glowTex, Vector3Add(pos, Vector3Scale(fwd, -6.0f)), 10.0f, {255, 65, 150, 210});
+    DrawBillboard(camera, glowTex, Vector3Add(pos, Vector3Scale(fwd, -6.0f)),
+                  10.5f * pulse, {255, 65, 150, 215});
+    EndBlendMode();
+}
+
+void spawnAlienBoss(AlienBoss& boss,
+                    const SimulationConfig& cfg,
+                    int wave,
+                    const PlayerShip& ship,
+                    std::mt19937& rng) {
+    if (wave < 5) {
+        boss.active = false;
+        return;
+    }
+
+    const Vec3 minB = cfg.worldBounds.min;
+    const Vec3 maxB = cfg.worldBounds.max;
+    std::uniform_real_distribution<float> angleDist(0.0f, 6.283185f);
+    std::uniform_real_distribution<float> yDist(-95.0f, 95.0f);
+
+    const float angle = angleDist(rng);
+    const float spawnDist = 420.0f;
+    const float pad = boss.radius + 45.0f;
+    boss.position = {
+        std::clamp(ship.position.x + std::cos(angle) * spawnDist, minB.x + pad, maxB.x - pad),
+        std::clamp(ship.position.y + yDist(rng), minB.y + pad, maxB.y - pad),
+        std::clamp(ship.position.z + std::sin(angle) * spawnDist, minB.z + pad, maxB.z - pad),
+    };
+    boss.velocity = {0.0f, 0.0f, 0.0f};
+    boss.yaw = std::atan2(ship.position.x - boss.position.x, ship.position.z - boss.position.z);
+    boss.pitch = 0.0f;
+    boss.bank = 0.0f;
+    boss.maxHp = 55 + (wave - 5) * 20;
+    boss.hp = boss.maxHp;
+    boss.fireCooldown = 2.2f;
+    boss.volleyCooldown = 6.5f;
+    boss.summonCooldown = 9.5f;
+    boss.hitFlash = 0.0f;
+    boss.orbitPhase = angle;
+    boss.active = true;
+    boss.warnedWaveClear = false;
+}
+
+void drawAlienBossModel(const AlienBoss& boss,
+                        Model* bossModel,
+                        bool hasBossModel,
+                        const Camera3D& camera,
+                        const Texture2D& glowTex,
+                        float animTime) {
+    if (!boss.active) {
+        return;
+    }
+    const Vector3 fwd = Vector3Normalize(boss.forward());
+    const Vector3 baseLeft = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, fwd));
+    const Vector3 baseUp = Vector3CrossProduct(fwd, baseLeft);
+    const float cb = std::cos(boss.bank);
+    const float sb = std::sin(boss.bank);
+    const Vector3 left = Vector3Add(Vector3Scale(baseLeft, cb), Vector3Scale(baseUp, sb));
+    const Vector3 up = Vector3CrossProduct(fwd, left);
+    const Vector3 pos = toRayVec(boss.position);
+    const float pulse = 0.88f + 0.12f * std::sin(animTime * 4.5f);
+
+    if (hasBossModel && bossModel != nullptr) {
+        constexpr float kBossScale = 28.0f;  // ~78u wingspan capital dreadnought matching 36u hit radius
+        Matrix orient = MatrixIdentity();
+        orient.m0 = left.x * kBossScale;
+        orient.m1 = left.y * kBossScale;
+        orient.m2 = left.z * kBossScale;
+        orient.m4 = up.x * kBossScale;
+        orient.m5 = up.y * kBossScale;
+        orient.m6 = up.z * kBossScale;
+        orient.m8 = fwd.x * kBossScale;
+        orient.m9 = fwd.y * kBossScale;
+        orient.m10 = fwd.z * kBossScale;
+        // Center model bounds vertically/longitudinally around boss.position
+        bossModel->transform = MatrixMultiply(MatrixTranslate(0.0f, -0.931f, -0.024f), orient);
+
+        const Color tint = (boss.hitFlash > 0.0f) ? Color{255, 190, 190, 255} : WHITE;
+        DrawModel(*bossModel, pos, 1.0f, tint);
+    } else {
+        const Color hull = (boss.hitFlash > 0.0f) ? WHITE : Color{70, 24, 96, 255};
+        DrawSphereEx(pos, boss.radius * 0.75f, 10, 8, hull);
+        DrawCylinderEx(Vector3Subtract(pos, Vector3Scale(left, 34.0f)),
+                       Vector3Add(pos, Vector3Scale(left, 34.0f)), 7.0f, 7.0f, 8, Color{150, 35, 70, 255});
+    }
+
+    if (boss.hitFlash > 0.0f) {
+        DrawSphereWires(pos, boss.radius + 2.5f, 8, 12, {255, 120, 160, 140});
+    }
+
+    // Twin capital reactor thrusters + ventral energy core glow
+    BeginBlendMode(BLEND_ADDITIVE);
+    for (int side : {-1, 1}) {
+        const Vector3 thruster = Vector3Add(
+            Vector3Add(pos, Vector3Scale(fwd, -30.0f)),
+            Vector3Scale(left, static_cast<float>(side) * 14.0f));
+        DrawBillboard(camera, glowTex, thruster, 28.0f * pulse, {255, 70, 105, 220});
+    }
+    DrawBillboard(camera, glowTex, pos, 54.0f * pulse, {255, 40, 85, 85});
     EndBlendMode();
 }
 
@@ -653,9 +1047,11 @@ void resetShip(PlayerShip& ship, const SimulationScene& scene) {
     ship.yaw = 0.0f;
     ship.pitch = -0.08f;
     ship.bank = 0.0f;
+    ship.turnRateSmooth = 0.0f;
     ship.shield = 100.0f;
     ship.invulnTimer = 0.0f;
     ship.impactTimer = 0.0f;
+    ship.muzzleFlashTimer = 0.0f;
     ship.fireCooldown = 0.0f;
     ship.empCooldown = 0.0f;
 }
@@ -688,11 +1084,12 @@ void updateShip(PlayerShip& ship,
     if (mouseLookActive) {
         ship.yaw -= mouseDelta.x * kMouseSens;
         ship.pitch = std::clamp(ship.pitch - mouseDelta.y * kMouseSens, -1.25f, 1.25f);
-        turnInput += std::clamp(mouseDelta.x * 0.08f, -1.0f, 1.0f);
+        turnInput += std::clamp(mouseDelta.x * 0.09f, -1.0f, 1.0f);
         turnInput = std::clamp(turnInput, -1.0f, 1.0f);
     }
 
-    ship.bank += (turnInput * 0.45f - ship.bank) * std::min(1.0f, 8.0f * dt);
+    ship.turnRateSmooth += (turnInput - ship.turnRateSmooth) * std::min(1.0f, 14.0f * dt);
+    ship.bank += (ship.turnRateSmooth * 0.65f - ship.bank) * std::min(1.0f, 9.0f * dt);
 
     const Vector3 fwd = ship.forward();
     const float thrust = (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) ? 320.0f : 170.0f;
@@ -722,6 +1119,9 @@ void updateShip(PlayerShip& ship,
     if (ship.impactTimer > 0.0f) {
         ship.impactTimer = std::max(0.0f, ship.impactTimer - dt);
     }
+    if (ship.muzzleFlashTimer > 0.0f) {
+        ship.muzzleFlashTimer = std::max(0.0f, ship.muzzleFlashTimer - dt);
+    }
     if (ship.invulnTimer > 0.0f) {
         ship.invulnTimer = std::max(0.0f, ship.invulnTimer - dt);
     }
@@ -737,7 +1137,8 @@ void drawShipModel(const PlayerShip& ship,
                    Model* omenModel,
                    bool hasOmenModel,
                    const Camera3D& camera,
-                   const Texture2D& glowTex) {
+                   const Texture2D& glowTex,
+                   float animTime) {
     const Vector3 fwd = Vector3Normalize(ship.forward());
     const Vector3 baseLeft = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, fwd));
     const Vector3 baseUp = Vector3CrossProduct(fwd, baseLeft);
@@ -746,6 +1147,9 @@ void drawShipModel(const PlayerShip& ship,
     const float sb = std::sin(ship.bank);
     const Vector3 left = Vector3Add(Vector3Scale(baseLeft, cb), Vector3Scale(baseUp, sb));
     const Vector3 up = Vector3CrossProduct(fwd, left);
+
+    const bool boosting = (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) && IsKeyDown(KEY_W);
+    const float pulse = 0.88f + 0.12f * std::sin(animTime * 48.0f);
 
     if (hasOmenModel && omenModel != nullptr) {
         constexpr float kShipScale = 1.0f;  // native mesh size (~13u wingspan) matches the 7.5u hit radius
@@ -767,12 +1171,25 @@ void drawShipModel(const PlayerShip& ship,
         const Vector3 thruster = Vector3Add(ship.position, Vector3Scale(fwd, -4.0f));
         BeginBlendMode(BLEND_ADDITIVE);
         if (IsKeyDown(KEY_W)) {
-            const Vector3 exhaust = Vector3Add(thruster, Vector3Scale(fwd, -6.0f));
-            DrawCylinderEx(thruster, exhaust, 1.7f, 0.15f, 10, {255, 140, 40, 200});
-            DrawCylinderEx(thruster, Vector3Add(thruster, Vector3Scale(fwd, -3.6f)), 0.9f, 0.08f, 8, {180, 240, 255, 255});
-            DrawBillboard(camera, glowTex, thruster, 10.0f, {120, 210, 255, 200});
+            const float flameLen = (boosting ? 9.2f : 6.0f) * pulse;
+            const float flameRad = boosting ? 2.1f : 1.7f;
+            const Vector3 exhaust = Vector3Add(thruster, Vector3Scale(fwd, -flameLen));
+            DrawCylinderEx(thruster, exhaust, flameRad, 0.15f, 10,
+                           boosting ? Color{95, 225, 255, 220} : Color{255, 140, 40, 200});
+            DrawCylinderEx(thruster, Vector3Add(thruster, Vector3Scale(fwd, -flameLen * 0.62f)),
+                           flameRad * 0.55f, 0.08f, 8, {205, 248, 255, 255});
+            DrawBillboard(camera, glowTex, thruster, (boosting ? 13.5f : 10.0f) * pulse,
+                          boosting ? Color{140, 235, 255, 230} : Color{120, 210, 255, 200});
         } else {
-            DrawBillboard(camera, glowTex, thruster, 5.5f, {90, 170, 255, 130});  // idle engine glow
+            DrawBillboard(camera, glowTex, thruster, 5.5f * pulse, {90, 170, 255, 130});  // idle engine glow
+        }
+        if (ship.muzzleFlashTimer > 0.0f) {
+            const float mf = std::clamp(ship.muzzleFlashTimer / 0.06f, 0.0f, 1.0f);
+            const Vector3 shipTail = Vector3Add(ship.position, Vector3Scale(fwd, -2.5f));
+            for (int side : {-1, 1}) {
+                const Vector3 muzzle = Vector3Add(shipTail, Vector3Scale(left, static_cast<float>(side) * 5.6f));
+                DrawBillboard(camera, glowTex, muzzle, 11.0f * mf, {150, 245, 255, static_cast<unsigned char>(220.0f * mf)});
+            }
         }
         EndBlendMode();
         return;
@@ -1384,6 +1801,7 @@ void drawCoreWaypoints(const PlayerShip& ship,
                        const Camera3D& camera,
                        const std::vector<DataCore>& cores,
                        const std::vector<AlienShip>& aliens,
+                       const AlienBoss& boss,
                        int screenW,
                        int screenH) {
     const Vector3 camFwd = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
@@ -1427,12 +1845,50 @@ void drawCoreWaypoints(const PlayerShip& ship,
         hudText(TextFormat("ALIEN %.0fu [%d/%d]", dist, alien.hp, alien.maxHp),
                  static_cast<int>(scr.x) + 16, static_cast<int>(scr.y) - 6, 13, alienCol);
     }
+
+    if (boss.active) {
+        const Vector3 bWorld = toRayVec(boss.position);
+        const Vector3 toBoss = Vector3Subtract(bWorld, camera.position);
+        if (Vector3DotProduct(toBoss, camFwd) > 0.0f) {
+            const Vector2 scr = GetWorldToScreen(bWorld, camera);
+            if (scr.x >= 30.0f && scr.x <= static_cast<float>(screenW) - 30.0f &&
+                scr.y >= 30.0f && scr.y <= static_cast<float>(screenH) - 30.0f) {
+                const float dist = Vector3Distance(ship.position, bWorld);
+                const Color bossCol{255, 95, 70, 245};
+                DrawPolyLines({scr.x, scr.y}, 4, 22.0f, 45.0f, bossCol);
+                hudText(TextFormat("MOTHERSHIP %.0fu [%d/%d]", dist, boss.hp, boss.maxHp),
+                        static_cast<int>(scr.x) + 24, static_cast<int>(scr.y) - 7, 14, bossCol);
+            }
+        }
+    }
+}
+
+void drawBossHealthBar(const AlienBoss& boss, int screenW, bool chaseCamera) {
+    if (!boss.active) {
+        return;
+    }
+    const int barW = 420;
+    const int barH = 44;
+    const int x = screenW / 2 - barW / 2;
+    const int y = chaseCamera ? 92 : 112;
+    const bool phase2 = (boss.hp * 100 <= boss.maxHp * 65);
+    const Color accent = phase2 ? Color{255, 65, 95, 255} : Color{255, 135, 65, 255};
+
+    drawHudFrame(x, y, barW, barH, accent, 200);
+    const char* title = phase2 ? "ALIEN MOTHERSHIP  [PHASE II]" : "ALIEN MOTHERSHIP";
+    hudText(title, x + 12, y + 6, 14, accent);
+    const char* hpStr = TextFormat("%d / %d", boss.hp, boss.maxHp);
+    hudText(hpStr, x + barW - 12 - hudMeasure(hpStr, 14), y + 6, 14, RAYWHITE);
+    drawProgressBar(x + 12, y + 25, barW - 24, 10,
+                    static_cast<float>(boss.hp) / static_cast<float>(std::max(1, boss.maxHp)),
+                    accent, {30, 12, 20, 225});
 }
 
 void drawProximityRadar(const PlayerShip& ship,
                         const SimulationScene& scene,
                         const std::vector<DataCore>& cores,
                         const std::vector<AlienShip>& aliens,
+                        const AlienBoss& boss,
                         bool arcadeMode,
                         DistributionMode distMode,
                         const std::vector<uint32_t>& shipNearby,
@@ -1569,6 +2025,20 @@ void drawProximityRadar(const PlayerShip& ship,
                 DrawPoly({bx, by}, 3, 4.5f, 180.0f, {255, 65, 135, 255});
             }
         }
+        if (boss.active) {
+            const float dx = boss.position.x - ship.position.x;
+            const float dz = boss.position.z - ship.position.z;
+            const float localRight = dx * rightX + dz * rightZ;
+            const float localFwd = dx * fwdX + dz * fwdZ;
+            const float len = std::sqrt(localRight * localRight + localFwd * localFwd);
+            if (len > 1e-3f) {
+                const float rPlot = std::min(scopeRadius - 4.0f, (len / kRadarRange) * scopeRadius);
+                const float bx = static_cast<float>(cx) + (localRight / len) * rPlot;
+                const float by = static_cast<float>(cy) - (localFwd / len) * rPlot;
+                DrawPoly({bx, by}, 4, 6.5f, 45.0f, {255, 85, 55, 255});
+                DrawPolyLines({bx, by}, 4, 8.0f, 45.0f, GOLD);
+            }
+        }
     }
 
     // Center ship triangle
@@ -1633,7 +2103,14 @@ int main() {
 
     const std::string fontPath = resolveAssetPath("assets/fonts/anonymous_pro_bold.ttf");
     if (FileExists(fontPath.c_str())) {
-        gHudFont = LoadFontEx(fontPath.c_str(), 64, nullptr, 0);
+        // raylib's default set is ASCII only; any glyph not listed here renders as '?'
+        std::vector<int> codepoints;
+        for (int c = 32; c <= 126; ++c) {
+            codepoints.push_back(c);
+        }
+        codepoints.push_back(0x2014);  // em dash, used in banner text
+        gHudFont = LoadFontEx(fontPath.c_str(), 64, codepoints.data(),
+                              static_cast<int>(codepoints.size()));
         if (gHudFont.texture.id != 0) {
             GenTextureMipmaps(&gHudFont.texture);
             SetTextureFilter(gHudFont.texture, TEXTURE_FILTER_TRILINEAR);
@@ -1649,7 +2126,7 @@ int main() {
     simCfg.clusterCount = 4;
     simCfg.clusterStdDev = 26.0f;
 
-    DistributionMode distMode = DistributionMode::Clustered;
+    DistributionMode distMode = DistributionMode::Uniform;
     SolverKind solver = SolverKind::OctreeMode;
 
     SimulationScene scene = generateScene(simCfg, distMode);
@@ -1662,7 +2139,7 @@ int main() {
     resetShip(ship, scene);
 
     bool chaseCamera = true;
-    bool showWireframes = true;
+    bool showWireframes = false;
     bool highlightCollisions = true;
     bool paused = false;
     bool compactHud = false;
@@ -1676,10 +2153,25 @@ int main() {
     std::mt19937 fxRng(777);
     std::vector<BlasterBolt> bolts;
     std::vector<SparkParticle> sparks;
+    std::vector<ShockRing> shockRings;
+    std::vector<ShipTrailSample> shipTrail;
+    float shipTrailTimer = 0.0f;
+    float animTime = 0.0f;
+    float cameraShake = 0.0f;
     std::vector<uint32_t> boltCandidates;
     std::vector<uint32_t> empCandidates;
     std::vector<DataCore> dataCores;
     EmpWave empWave;
+
+    // 180 local 3D space-dust motes that wrap seamlessly around the camera for velocity streaks
+    std::vector<Vector3> dustMotes;
+    {
+        std::uniform_real_distribution<float> dustDist(-140.0f, 140.0f);
+        dustMotes.reserve(180);
+        for (int i = 0; i < 180; ++i) {
+            dustMotes.push_back({dustDist(fxRng), dustDist(fxRng), dustDist(fxRng)});
+        }
+    }
 
     int wave = 1;
     int score = 0;
@@ -1690,18 +2182,20 @@ int main() {
     float comboTimer = 0.0f;
     float hitMarkerTimer = 0.0f;
     float bannerTimer = 2.6f;
-    std::string bannerText = "WAVE 1: FLY INTO CLUSTERS TO SALVAGE PLANETS";
+    std::string bannerText = "WAVE 1: SALVAGE ALL PLANETS IN THE SECTOR";
     Color bannerColor = GOLD;
 
     spawnDataCores(dataCores, scene, simCfg, distMode, 5, fxRng);
 
-    // Precompute 64 deterministic asteroid orientations for zero-trig instancing
+    // Precompute 64 deterministic base asteroid orientations + smooth per-frame tumble table
+    std::array<Matrix, 64> rockBaseRotTable{};
     std::array<Matrix, 64> rockRotTable{};
-    for (std::size_t i = 0; i < rockRotTable.size(); ++i) {
+    for (std::size_t i = 0; i < rockBaseRotTable.size(); ++i) {
         const float rx = static_cast<float>((i * 37) % 360) * DEG2RAD;
         const float ry = static_cast<float>((i * 73) % 360) * DEG2RAD;
         const float rz = static_cast<float>((i * 113) % 360) * DEG2RAD;
-        rockRotTable[i] = MatrixRotateXYZ({rx, ry, rz});
+        rockBaseRotTable[i] = MatrixRotateXYZ({rx, ry, rz});
+        rockRotTable[i] = rockBaseRotTable[i];
     }
 
     // Load sculpted low-poly asteroid mesh & triplanar rock texture
@@ -1813,8 +2307,30 @@ int main() {
         }
     }
 
-    // Planet mesh & 3 procedural textures (Terran, Gas Giant, Ice) for collectables
-    Mesh planetMesh = GenMeshSphere(1.0f, 20, 20);
+    // Planet shaders, atmospheric Fresnel mesh & translucent planetary ring mesh
+    Shader planetShader = LoadShaderFromMemory(kShipVS, kPlanetFS);
+    planetShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(planetShader, "mvp");
+    planetShader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocation(planetShader, "matModel");
+    const int planetViewPosLoc = GetShaderLocation(planetShader, "viewPos");
+    const int planetFogColorLoc = GetShaderLocation(planetShader, "fogColor");
+    const int planetFogDensityLoc = GetShaderLocation(planetShader, "fogDensity");
+    const int planetTimeLoc = GetShaderLocation(planetShader, "uTime");
+    const int planetRimColorLoc = GetShaderLocation(planetShader, "rimColor");
+    SetShaderValue(planetShader, planetFogColorLoc, &fogColor, SHADER_UNIFORM_VEC3);
+
+    Shader ringShader = LoadShaderFromMemory(kShipVS, kRingFS);
+    ringShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(ringShader, "mvp");
+    ringShader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocation(ringShader, "matModel");
+    const int ringViewPosLoc = GetShaderLocation(ringShader, "viewPos");
+    const int ringFogColorLoc = GetShaderLocation(ringShader, "fogColor");
+    const int ringFogDensityLoc = GetShaderLocation(ringShader, "fogDensity");
+    const int ringTimeLoc = GetShaderLocation(ringShader, "uTime");
+    SetShaderValue(ringShader, ringFogColorLoc, &fogColor, SHADER_UNIFORM_VEC3);
+
+    Mesh planetMesh = GenMeshSphere(1.0f, 28, 24);
+    Mesh planetRingMesh = createRingMesh(1.36f, 2.08f, 48);
+    Material ringMat = LoadMaterialDefault();
+    ringMat.shader = ringShader;
     std::array<Texture2D, 3> planetTextures{};
     std::array<Material, 3> planetMats{};
     const char* planetTexPaths[3] = {
@@ -1824,7 +2340,7 @@ int main() {
     };
     for (std::size_t i = 0; i < 3; ++i) {
         planetMats[i] = LoadMaterialDefault();
-        planetMats[i].shader = shipShader;
+        planetMats[i].shader = planetShader;
         const std::string resolvedPlanetTex = resolveAssetPath(planetTexPaths[i]);
         if (FileExists(resolvedPlanetTex.c_str())) {
             planetTextures[i] = LoadTexture(resolvedPlanetTex.c_str());
@@ -1834,17 +2350,48 @@ int main() {
         }
     }
 
-    // Optional drop-in Alien NPC 3D model + skin (assets/alien/alien.obj + alien_skin.png)
+    // Load Alien Interceptor 3D model: prefer blue_ufo.glb, fallback to custom alien.obj + alien_skin.png
+    Shader alienShader = LoadShaderFromMemory(kShipVS, kAlienFS);
+    alienShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(alienShader, "mvp");
+    alienShader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocation(alienShader, "matModel");
+    alienShader.locs[SHADER_LOC_MAP_EMISSION] = GetShaderLocation(alienShader, "emissiveTex");
+    const int alienViewPosLoc = GetShaderLocation(alienShader, "viewPos");
+    const int alienFogColorLoc = GetShaderLocation(alienShader, "fogColor");
+    const int alienFogDensityLoc = GetShaderLocation(alienShader, "fogDensity");
+    const int alienTimeLoc = GetShaderLocation(alienShader, "uTime");
+    const int alienHasEmissiveLoc = GetShaderLocation(alienShader, "hasEmissive");
+    SetShaderValue(alienShader, alienFogColorLoc, &fogColor, SHADER_UNIFORM_VEC3);
+
     Model alienModel{};
     bool hasAlienModel = false;
+    bool isAlienUfoGlb = false;
     Texture2D alienSkinTex{};
+    const std::string resolvedUfoGlb = resolveAssetPath("assets/alien/blue_ufo.glb");
     const std::string resolvedAlienObj = resolveAssetPath("assets/alien/alien.obj");
-    if (FileExists(resolvedAlienObj.c_str())) {
+    if (FileExists(resolvedUfoGlb.c_str())) {
+        alienModel = LoadModel(resolvedUfoGlb.c_str());
+        if (alienModel.meshCount > 0) {
+            hasAlienModel = true;
+            isAlienUfoGlb = true;
+            float hasEmissiveVal = 0.0f;
+            for (int m = 0; m < alienModel.materialCount; ++m) {
+                smoothTexture(alienModel.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture);
+                if (alienModel.materials[m].maps[MATERIAL_MAP_EMISSION].texture.id > 1) {
+                    smoothTexture(alienModel.materials[m].maps[MATERIAL_MAP_EMISSION].texture);
+                    hasEmissiveVal = 1.0f;
+                }
+                alienModel.materials[m].shader = alienShader;
+            }
+            SetShaderValue(alienShader, alienHasEmissiveLoc, &hasEmissiveVal, SHADER_UNIFORM_FLOAT);
+        }
+    } else if (FileExists(resolvedAlienObj.c_str())) {
         alienModel = LoadModel(resolvedAlienObj.c_str());
         if (alienModel.meshCount > 0) {
             hasAlienModel = true;
+            float noEmissive = 0.0f;
+            SetShaderValue(alienShader, alienHasEmissiveLoc, &noEmissive, SHADER_UNIFORM_FLOAT);
             for (int m = 0; m < alienModel.materialCount; ++m) {
-                alienModel.materials[m].shader = shipShader;
+                alienModel.materials[m].shader = alienShader;
             }
             const std::string resolvedAlienTex = resolveAssetPath("assets/alien/alien_skin.png");
             if (FileExists(resolvedAlienTex.c_str())) {
@@ -1861,6 +2408,64 @@ int main() {
     std::vector<AlienBolt> alienBolts;
     std::vector<uint32_t> alienAvoidCandidates;
     int aliensDestroyed = 0;
+
+    // Wave 5+ Alien Mothership Boss shaders & GLB model (assets/boss/mothership.glb)
+    Shader bossHullShader = LoadShaderFromMemory(kShipVS, kShipFS);
+    bossHullShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(bossHullShader, "mvp");
+    bossHullShader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocation(bossHullShader, "matModel");
+    const int bossHullViewPosLoc = GetShaderLocation(bossHullShader, "viewPos");
+    const int bossHullFogColorLoc = GetShaderLocation(bossHullShader, "fogColor");
+    const int bossHullFogDensityLoc = GetShaderLocation(bossHullShader, "fogDensity");
+    SetShaderValue(bossHullShader, bossHullFogColorLoc, &fogColor, SHADER_UNIFORM_VEC3);
+
+    Shader bossGlowShader = LoadShaderFromMemory(kShipVS, kBossGlowFS);
+    bossGlowShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(bossGlowShader, "mvp");
+    bossGlowShader.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocation(bossGlowShader, "matModel");
+    const int bossGlowViewPosLoc = GetShaderLocation(bossGlowShader, "viewPos");
+    const int bossGlowFogColorLoc = GetShaderLocation(bossGlowShader, "fogColor");
+    const int bossGlowFogDensityLoc = GetShaderLocation(bossGlowShader, "fogDensity");
+    const int bossGlowTimeLoc = GetShaderLocation(bossGlowShader, "uTime");
+    SetShaderValue(bossGlowShader, bossGlowFogColorLoc, &fogColor, SHADER_UNIFORM_VEC3);
+
+    Model bossModel{};
+    bool hasBossModel = false;
+    const std::string resolvedBossGlb = resolveAssetPath("assets/boss/mothership.glb");
+    if (FileExists(resolvedBossGlb.c_str())) {
+        bossModel = LoadModel(resolvedBossGlb.c_str());
+        if (bossModel.meshCount > 0) {
+            hasBossModel = true;
+            for (int m = 0; m < bossModel.materialCount; ++m) {
+                smoothTexture(bossModel.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture);
+                bossModel.materials[m].shader = bossHullShader;
+            }
+            // Restore Sketchfab GLTF emissive accents that LoadGLTF skips when no emissiveTexture exists
+            if (bossModel.materialCount > 2) {
+                bossModel.materials[2].shader = bossGlowShader;
+                bossModel.materials[2].maps[MATERIAL_MAP_DIFFUSE].color = {255, 35, 55, 255};
+            }
+            if (bossModel.materialCount > 3) {
+                bossModel.materials[3].shader = bossGlowShader;
+                bossModel.materials[3].maps[MATERIAL_MAP_DIFFUSE].color = {50, 255, 85, 255};
+            }
+            if (bossModel.materialCount > 5) {
+                bossModel.materials[5].shader = bossGlowShader;
+                bossModel.materials[5].maps[MATERIAL_MAP_DIFFUSE].color = {255, 75, 25, 255};
+            }
+            if (bossModel.materialCount > 7) {
+                bossModel.materials[7].shader = bossGlowShader;
+                bossModel.materials[7].maps[MATERIAL_MAP_DIFFUSE].color = {255, 115, 25, 255};
+            }
+            if (bossModel.materialCount > 8) {
+                bossModel.materials[8].maps[MATERIAL_MAP_DIFFUSE].color = {80, 130, 175, 125};
+            }
+            if (bossModel.materialCount > 10) {
+                bossModel.materials[10].maps[MATERIAL_MAP_DIFFUSE].color = {110, 16, 22, 255};
+            }
+        }
+    }
+
+    AlienBoss boss;
+    int bossesDestroyed = 0;
 
     std::vector<Matrix> normalTransforms;
     std::vector<Matrix> collideTransforms;
@@ -1897,12 +2502,19 @@ int main() {
             alienBolts.clear();
             aliens.clear();
             sparks.clear();
+            shockRings.clear();
+            shipTrail.clear();
             empWave.timer = 0.0f;
             resetShip(ship, scene);
             snapCamera = true;
             spawnDataCores(dataCores, scene, simCfg, distMode, std::min(10, 4 + wave), fxRng);
             if (arcadeMode && wave >= 3) {
                 spawnAlienSquadron(aliens, scene, simCfg, wave, score, fxRng);
+            }
+            if (arcadeMode && wave >= 5) {
+                spawnAlienBoss(boss, simCfg, wave, ship, fxRng);
+            } else {
+                boss.active = false;
             }
         }
         if (IsKeyPressed(KEY_V)) {
@@ -1964,6 +2576,8 @@ int main() {
             alienBolts.clear();
             aliens.clear();
             sparks.clear();
+            shockRings.clear();
+            shipTrail.clear();
             empWave.timer = 0.0f;
             resetShip(ship, scene);
             snapCamera = true;
@@ -1971,12 +2585,14 @@ int main() {
             score = 0;
             destroyedCount = 0;
             aliensDestroyed = 0;
+            bossesDestroyed = 0;
+            boss.active = false;
             coresSalvaged = 0;
             combo = 1;
             comboTimer = 0.0f;
             gameOver = false;
             spawnDataCores(dataCores, scene, simCfg, distMode, 5, fxRng);
-            bannerText = arcadeMode ? "WAVE 1: FLY INTO CLUSTERS TO SALVAGE PLANETS" : "SANDBOX RESET";
+            bannerText = arcadeMode ? "WAVE 1: SALVAGE ALL PLANETS IN THE SECTOR" : "SANDBOX RESET";
             bannerColor = arcadeMode ? GOLD : SKYBLUE;
             bannerTimer = 2.4f;
         }
@@ -2007,12 +2623,47 @@ int main() {
         }
 
         // Simulation step
+        if (!paused) {
+            animTime += dt;
+            const std::array<Matrix, 4> spinMats = {
+                MatrixRotateY(animTime * 0.26f),
+                MatrixRotateX(-animTime * 0.33f),
+                MatrixRotateZ(animTime * 0.21f),
+                MatrixRotateY(-animTime * 0.29f),
+            };
+            for (std::size_t k = 0; k < rockRotTable.size(); ++k) {
+                rockRotTable[k] = MatrixMultiply(spinMats[k & 3], rockBaseRotTable[k]);
+            }
+        }
         if (!paused && !gameOver) {
             stepSimulation(scene, simCfg, dt);
         }
         if (!gameOver) {
             updateShip(ship, simCfg.worldBounds, dt, mouseDelta, mouseLocked && chaseCamera);
+
+            shipTrailTimer -= dt;
+            if (shipTrailTimer <= 0.0f && Vector3Length(ship.velocity) > 18.0f) {
+                shipTrailTimer = 0.022f;
+                const Vector3 fwd = Vector3Normalize(ship.forward());
+                const Vector3 baseLeft = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, fwd));
+                const Vector3 baseUp = Vector3CrossProduct(fwd, baseLeft);
+                const float cb = std::cos(ship.bank);
+                const float sb = std::sin(ship.bank);
+                const Vector3 left = Vector3Add(Vector3Scale(baseLeft, cb), Vector3Scale(baseUp, sb));
+                const Vector3 tail = Vector3Add(ship.position, Vector3Scale(fwd, -4.5f));
+                shipTrail.push_back({
+                    Vector3Add(tail, Vector3Scale(left, 6.2f)),
+                    Vector3Add(tail, Vector3Scale(left, -6.2f)),
+                    Vector3Add(ship.position, Vector3Scale(fwd, -5.0f)),
+                });
+                if (shipTrail.size() > 18) {
+                    shipTrail.erase(shipTrail.begin());
+                }
+            } else if (Vector3Length(ship.velocity) <= 18.0f && !shipTrail.empty()) {
+                shipTrail.erase(shipTrail.begin());
+            }
         }
+        cameraShake *= std::exp(-12.0f * dt);
 
         if (comboTimer > 0.0f) {
             comboTimer -= dt;
@@ -2046,6 +2697,8 @@ int main() {
                 bolts.push_back({toVec3(muzzle), toVec3(muzzle), toVec3(boltVel), 1.8f, 2.2f});
             }
             ship.fireCooldown = 0.11f;
+            ship.muzzleFlashTimer = 0.06f;
+            cameraShake = std::max(cameraShake, 0.08f);
         }
 
         // Broad-phase benchmarked live per frame
@@ -2103,6 +2756,7 @@ int main() {
 
             int hitIdx = -1;
             int hitAlienIdx = -1;
+            bool hitBoss = false;
             float bestDistSq = 1e30f;
             for (uint32_t idx : boltCandidates) {
                 const Body& target = scene.bodies[idx];
@@ -2125,9 +2779,47 @@ int main() {
                         if (dSq < bestDistSq) {
                             bestDistSq = dSq;
                             hitAlienIdx = static_cast<int>(aIdx);
+                            hitBoss = false;
                         }
                     }
                 }
+                if (boss.active &&
+                    segmentHitsSphere(bolt.prevPos, bolt.pos, boss.position, boss.radius + bolt.radius)) {
+                    const float dSq = Vec3::distanceSq(bolt.prevPos, boss.position);
+                    if (dSq < bestDistSq) {
+                        bestDistSq = dSq;
+                        hitBoss = true;
+                        hitAlienIdx = -1;
+                    }
+                }
+            }
+
+            if (hitBoss) {
+                boss.hp -= 1;
+                boss.hitFlash = 0.14f;
+                hitMarkerTimer = 0.16f;
+                score += 25 * combo;
+                const Vec3 hitPt = bolt.pos;
+                spawnExplosionSparks(sparks, hitPt, fxRng, (boss.hp <= 0) ? 55 : 10);
+                if (boss.hp <= 0) {
+                    boss.active = false;
+                    ++bossesDestroyed;
+                    const int bossBonus = 2500 * wave;
+                    score += bossBonus;
+                    ship.shield = std::min(100.0f, ship.shield + 45.0f);
+                    cameraShake = std::max(cameraShake, 1.0f);
+                    shockRings.push_back({toRayVec(boss.position), {0.2f, 1.0f, 0.2f}, 20.0f, 10.0f, 110.0f, 0.65f, 0.65f, GOLD});
+                    shockRings.push_back({toRayVec(boss.position), {0.9f, 0.3f, 0.1f}, 68.0f, 8.0f, 88.0f, 0.52f, 0.52f, {255, 70, 110, 255}});
+                    bannerText = TextFormat("MOTHERSHIP DESTROYED! +%d  (+45%% SHIELD)", bossBonus);
+                    bannerColor = GOLD;
+                    bannerTimer = 2.6f;
+                } else {
+                    shockRings.push_back({toRayVec(hitPt), {0.0f, 1.0f, 0.2f}, 30.0f, 3.0f, 18.0f, 0.20f, 0.20f, {255, 95, 130, 220}});
+                }
+
+                bolts[i] = bolts.back();
+                bolts.pop_back();
+                continue;
             }
 
             if (hitAlienIdx >= 0) {
@@ -2142,6 +2834,10 @@ int main() {
                     combo = std::min(16, combo + 1);
                     comboTimer = 2.8f;
                     ++aliensDestroyed;
+                    cameraShake = std::max(cameraShake, 0.45f);
+                    shockRings.push_back({toRayVec(alien.position), {0.3f, 1.0f, 0.2f}, 25.0f, 4.0f, 36.0f, 0.42f, 0.42f, {255, 80, 170, 255}});
+                } else {
+                    shockRings.push_back({toRayVec(alien.position), {0.0f, 1.0f, 0.0f}, 0.0f, 3.0f, 16.0f, 0.22f, 0.22f, {120, 255, 195, 220}});
                 }
 
                 bolts[i] = bolts.back();
@@ -2152,6 +2848,7 @@ int main() {
             if (hitIdx >= 0) {
                 Body& hitBody = scene.bodies[static_cast<std::size_t>(hitIdx)];
                 spawnExplosionSparks(sparks, hitBody.position, fxRng, 14);
+                shockRings.push_back({toRayVec(hitBody.position), {0.2f, 0.9f, 0.4f}, 45.0f, 2.5f, hitBody.radius * 4.5f + 10.0f, 0.30f, 0.30f, {255, 175, 75, 235}});
                 respawnAsteroid(hitBody, static_cast<std::size_t>(hitIdx), scene, simCfg, distMode, fxRng);
                 score += 100 * combo;
                 combo = std::min(16, combo + 1);
@@ -2167,7 +2864,7 @@ int main() {
             ++i;
         }
 
-        // Update explosion sparks
+        // Update explosion sparks & expanding shockwave rings
         for (std::size_t i = 0; i < sparks.size();) {
             sparks[i].pos = Vector3Add(sparks[i].pos, Vector3Scale(sparks[i].vel, dt));
             sparks[i].life -= dt;
@@ -2175,6 +2872,18 @@ int main() {
                 sparks[i] = sparks.back();
                 sparks.pop_back();
             } else {
+                ++i;
+            }
+        }
+        for (std::size_t i = 0; i < shockRings.size();) {
+            ShockRing& sr = shockRings[i];
+            sr.life -= dt;
+            if (sr.life <= 0.0f) {
+                shockRings[i] = shockRings.back();
+                shockRings.pop_back();
+            } else {
+                const float p = 1.0f - (sr.life / sr.maxLife);
+                sr.radius = 2.5f + (sr.maxRadius - 2.5f) * (1.0f - (1.0f - p) * (1.0f - p));
                 ++i;
             }
         }
@@ -2208,10 +2917,32 @@ int main() {
                 hitThisFrame = true;
             }
         }
+        if (arcadeMode && boss.active && !hitThisFrame) {
+            const float rSum = ship.radius + boss.radius;
+            const Vec3 diff = shipPos - boss.position;
+            const float dSq = diff.lengthSq();
+            const float surfaceDist = std::max(0.0f, std::sqrt(dSq) - rSum);
+            if (surfaceDist < nearestHazardDist) {
+                nearestHazardDist = surfaceDist;
+            }
+            if (dSq <= rSum * rSum && dSq > 1e-6f) {
+                const float d = std::sqrt(dSq);
+                const Vec3 n = diff / d;
+                ship.position = {
+                    boss.position.x + n.x * (rSum + 2.0f),
+                    boss.position.y + n.y * (rSum + 2.0f),
+                    boss.position.z + n.z * (rSum + 2.0f),
+                };
+                ship.velocity = {n.x * 85.0f, n.y * 85.0f, n.z * 85.0f};
+                hitThisFrame = true;
+            }
+        }
         if (hitThisFrame && ship.impactTimer <= 0.0f) {
             ++ship.hullHits;
             ship.impactTimer = 0.35f;
-            spawnExplosionSparks(sparks, shipPos, fxRng, 10);
+            cameraShake = std::max(cameraShake, 0.75f);
+            spawnExplosionSparks(sparks, shipPos, fxRng, 14);
+            shockRings.push_back({ship.position, {0.2f, 1.0f, 0.3f}, 30.0f, 5.0f, 24.0f, 0.28f, 0.28f, {255, 80, 90, 235}});
             if (arcadeMode && ship.invulnTimer <= 0.0f && !gameOver) {
                 ship.shield = std::max(0.0f, ship.shield - 20.0f);
                 ship.invulnTimer = 0.75f;
@@ -2227,6 +2958,7 @@ int main() {
             ship.empCooldown = 5.5f;
             empWave.origin = ship.position;
             empWave.timer = empWave.duration;
+            cameraShake = std::max(cameraShake, 0.55f);
             empWave.queriedBoxes.clear();
 
             const Vec3 empExt{empWave.maxRadius, empWave.maxRadius, empWave.maxRadius};
@@ -2261,10 +2993,33 @@ int main() {
                         if (alien.hp <= 0) {
                             alien.alive = false;
                             spawnExplosionSparks(sparks, alien.position, fxRng, 26);
+                            shockRings.push_back({toRayVec(alien.position), {0.3f, 1.0f, 0.2f}, 25.0f, 4.0f, 36.0f, 0.42f, 0.42f, {255, 80, 170, 255}});
                             score += 350 * combo;
                             combo = std::min(16, combo + 1);
                             comboTimer = 2.8f;
                             ++aliensDestroyed;
+                        }
+                    }
+                }
+                if (boss.active) {
+                    const Vec3 away = boss.position - shipPos;
+                    const float dSq = away.lengthSq();
+                    const float effR = empWave.maxRadius + boss.radius * 0.5f;
+                    if (dSq <= effR * effR && dSq > 1e-4f) {
+                        const Vec3 dir = away / std::sqrt(dSq);
+                        boss.velocity += dir * 70.0f;
+                        boss.hp -= 6;
+                        boss.hitFlash = 0.28f;
+                        ++aliensShocked;
+                        if (boss.hp <= 0) {
+                            boss.active = false;
+                            ++bossesDestroyed;
+                            const int bossBonus = 2500 * wave;
+                            score += bossBonus;
+                            ship.shield = std::min(100.0f, ship.shield + 45.0f);
+                            cameraShake = std::max(cameraShake, 1.0f);
+                            shockRings.push_back({toRayVec(boss.position), {0.2f, 1.0f, 0.2f}, 20.0f, 10.0f, 110.0f, 0.65f, 0.65f, GOLD});
+                            shockRings.push_back({toRayVec(boss.position), {0.9f, 0.3f, 0.1f}, 68.0f, 8.0f, 88.0f, 0.52f, 0.52f, {255, 70, 110, 255}});
                         }
                     }
                 }
@@ -2410,6 +3165,23 @@ int main() {
                 alien.yaw += yawDiff * std::min(1.0f, 4.5f * dt);
                 const float targetPitch = std::asin(std::clamp(dirToPlayer.y, -0.92f, 0.92f));
                 alien.pitch += (targetPitch - alien.pitch) * std::min(1.0f, 4.5f * dt);
+                const float targetBank = std::clamp(-yawDiff * 1.4f + alien.strafeSign * 0.25f, -0.65f, 0.65f);
+                alien.bank += (targetBank - alien.bank) * std::min(1.0f, 6.0f * dt);
+
+                alien.trailTimer -= dt;
+                if (alien.trailTimer <= 0.0f) {
+                    alien.trailTimer = 0.035f;
+                    const Vector3 aFwd = Vector3Normalize(alien.forward());
+                    const Vector3 tailPt = Vector3Subtract(toRayVec(alien.position), Vector3Scale(aFwd, 6.5f));
+                    if (alien.trailCount < static_cast<int>(alien.trail.size())) {
+                        alien.trail[static_cast<std::size_t>(alien.trailCount++)] = tailPt;
+                    } else {
+                        for (std::size_t t = 1; t < alien.trail.size(); ++t) {
+                            alien.trail[t - 1] = alien.trail[t];
+                        }
+                        alien.trail.back() = tailPt;
+                    }
+                }
 
                 if (alien.fireCooldown <= 0.0f && dist <= 460.0f) {
                     const Vec3 alienFwd = toVec3(alien.forward());
@@ -2418,6 +3190,101 @@ int main() {
                         alienBolts.push_back({muzzle, muzzle, dirToPlayer * 310.0f, 2.4f, 2.0f});
                         alien.fireCooldown = alienFireDelay(fxRng);
                     }
+                }
+            }
+
+            // Update Wave 5+ Alien Mothership Boss
+            if (boss.active) {
+                boss.hitFlash = std::max(0.0f, boss.hitFlash - dt);
+                boss.fireCooldown = std::max(0.0f, boss.fireCooldown - dt);
+                boss.volleyCooldown = std::max(0.0f, boss.volleyCooldown - dt);
+                boss.summonCooldown = std::max(0.0f, boss.summonCooldown - dt);
+                boss.orbitPhase += dt * 0.22f;
+
+                const Vec3 flankOffset{
+                    std::cos(boss.orbitPhase) * 265.0f,
+                    std::sin(boss.orbitPhase * 1.4f) * 55.0f,
+                    std::sin(boss.orbitPhase) * 265.0f,
+                };
+                const Vec3 targetPos{
+                    std::clamp(shipPos.x + flankOffset.x, simCfg.worldBounds.min.x + 80.0f, simCfg.worldBounds.max.x - 80.0f),
+                    std::clamp(shipPos.y + flankOffset.y, simCfg.worldBounds.min.y + 80.0f, simCfg.worldBounds.max.y - 80.0f),
+                    std::clamp(shipPos.z + flankOffset.z, simCfg.worldBounds.min.z + 80.0f, simCfg.worldBounds.max.z - 80.0f),
+                };
+                const Vec3 toOrbit = targetPos - boss.position;
+                const float orbitD = std::sqrt(toOrbit.lengthSq());
+                const float bossSpeed = 48.0f + static_cast<float>(wave - 5) * 4.0f;
+                const Vec3 desiredVel = (orbitD > 1e-3f) ? ((toOrbit / orbitD) * bossSpeed) : Vec3{0.0f, 0.0f, 0.0f};
+                boss.velocity += (desiredVel - boss.velocity) * std::min(1.0f, 2.0f * dt);
+                boss.position += boss.velocity * dt;
+
+                // Capital ship parts asteroids cleanly via active spatial query
+                const Vec3 bossExt{boss.radius + 24.0f, boss.radius + 24.0f, boss.radius + 24.0f};
+                queryActiveRegion(solver, {boss.position - bossExt, boss.position + bossExt},
+                                  octree, grid32, grid64, scene.bodies, alienAvoidCandidates);
+                for (uint32_t idx : alienAvoidCandidates) {
+                    Body& b = scene.bodies[idx];
+                    const Vec3 away = b.position - boss.position;
+                    const float safeR = boss.radius + b.radius + 6.0f;
+                    const float bDistSq = away.lengthSq();
+                    if (bDistSq < safeR * safeR && bDistSq > 1e-4f) {
+                        const Vec3 dir = away / std::sqrt(bDistSq);
+                        b.velocity += dir * (95.0f * dt);
+                    }
+                }
+
+                const Vec3 toPlayer = shipPos - boss.position;
+                const float pDist = std::sqrt(std::max(toPlayer.lengthSq(), 1e-4f));
+                const Vec3 dirToPlayer = toPlayer / pDist;
+                const float targetYaw = std::atan2(dirToPlayer.x, dirToPlayer.z);
+                const float yawDiff = std::atan2(std::sin(targetYaw - boss.yaw), std::cos(targetYaw - boss.yaw));
+                boss.yaw += yawDiff * std::min(1.0f, 1.8f * dt);
+                const float targetPitch = std::asin(std::clamp(dirToPlayer.y, -0.55f, 0.55f));
+                boss.pitch += (targetPitch - boss.pitch) * std::min(1.0f, 1.6f * dt);
+                boss.bank += (std::clamp(-yawDiff * 0.9f, -0.22f, 0.22f) - boss.bank) * std::min(1.0f, 3.0f * dt);
+
+                const Vector3 bFwd = Vector3Normalize(boss.forward());
+                const Vector3 bLeft = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, bFwd));
+
+                if (boss.fireCooldown <= 0.0f && pDist <= 680.0f) {
+                    for (int side : {-1, 1}) {
+                        const Vector3 turretWorld = Vector3Add(
+                            Vector3Add(toRayVec(boss.position), Vector3Scale(bFwd, 18.0f)),
+                            Vector3Scale(bLeft, static_cast<float>(side) * 20.0f));
+                        const Vec3 tPos = toVec3(turretWorld);
+                        const Vec3 aimDiff = shipPos - tPos;
+                        const float aimLen = std::sqrt(std::max(aimDiff.lengthSq(), 1e-4f));
+                        const Vec3 aimDir = aimDiff / aimLen;
+                        alienBolts.push_back({tPos, tPos, aimDir * 290.0f, 3.2f, 3.2f});
+                    }
+                    boss.fireCooldown = (boss.hp * 100 <= boss.maxHp * 65) ? 1.45f : 1.95f;
+                }
+
+                // Phase II (< 65% HP): 5-bolt spread fan & occasional interceptor escort launch
+                if (boss.hp * 100 <= boss.maxHp * 65 && boss.volleyCooldown <= 0.0f && pDist <= 720.0f) {
+                    const Vec3 nose = boss.position + toVec3(bFwd) * 26.0f;
+                    const Vec3 perp = toVec3(bLeft);
+                    for (int s = -2; s <= 2; ++s) {
+                        Vec3 spread = dirToPlayer + perp * (static_cast<float>(s) * 0.14f);
+                        const float sl = std::sqrt(std::max(spread.lengthSq(), 1e-4f));
+                        spread = spread / sl;
+                        alienBolts.push_back({nose, nose, spread * 270.0f, 3.4f, 3.0f});
+                    }
+                    boss.volleyCooldown = 6.0f;
+                }
+                if (boss.hp * 100 <= boss.maxHp * 65 && boss.summonCooldown <= 0.0f && activeAliens < 10) {
+                    AlienShip escort;
+                    escort.position = boss.position + toVec3(bLeft) * 44.0f;
+                    escort.radius = 7.5f;
+                    escort.hp = 3;
+                    escort.maxHp = 3;
+                    escort.fireCooldown = 1.4f;
+                    escort.strafeSign = (activeAliens % 2 == 0) ? 1.0f : -1.0f;
+                    escort.orbitPhase = boss.orbitPhase + 1.5f;
+                    escort.preferredDist = 145.0f;
+                    escort.speedMult = 1.12f;
+                    aliens.push_back(escort);
+                    boss.summonCooldown = 10.5f;
                 }
             }
 
@@ -2433,8 +3300,10 @@ int main() {
                 }
                 if (segmentHitsSphere(ab.prevPos, ab.pos, shipPos, ship.radius + ab.radius)) {
                     spawnExplosionSparks(sparks, shipPos, fxRng, 12);
+                    cameraShake = std::max(cameraShake, 0.55f);
                     if (ship.invulnTimer <= 0.0f) {
-                        ship.shield = std::max(0.0f, ship.shield - 12.0f);
+                        const float dmg = (ab.radius > 2.5f) ? 16.0f : 12.0f;
+                        ship.shield = std::max(0.0f, ship.shield - dmg);
                         ship.invulnTimer = 0.55f;
                         ship.impactTimer = 0.35f;
                         if (ship.shield <= 0.0f) {
@@ -2470,6 +3339,7 @@ int main() {
                     score += 500 * wave;
                     ship.shield = std::min(100.0f, ship.shield + 20.0f);
                     spawnExplosionSparks(sparks, core.position, fxRng, 22);
+                    shockRings.push_back({toRayVec(core.position), {0.1f, 1.0f, 0.1f}, 18.0f, core.radius, core.radius * 3.8f, 0.45f, 0.45f, GOLD});
                     bannerText = TextFormat("PLANET SALVAGED! +%d  (+20%% SHIELD)", 500 * wave);
                     bannerColor = GOLD;
                     bannerTimer = 1.8f;
@@ -2479,25 +3349,39 @@ int main() {
             }
 
             if (coresRemaining == 0 && !dataCores.empty()) {
-                ++wave;
-                ship.shield = std::min(100.0f, ship.shield + 35.0f);
-                simCfg.bodyCount = std::min<std::size_t>(18000, 3000 + static_cast<std::size_t>(wave - 1) * 2500);
-                scene = generateScene(simCfg, distMode);
-                const int nextCores = std::min(10, 4 + wave);
-                spawnDataCores(dataCores, scene, simCfg, distMode, nextCores, fxRng);
-                alienBolts.clear();
-                spawnAlienSquadron(aliens, scene, simCfg, wave, score, fxRng);
-                activeAliens = static_cast<int>(aliens.size());
-                coresRemaining = nextCores;
-                if (wave >= 3 && !aliens.empty()) {
-                    bannerText = TextFormat("WAVE %d — %zu ASTEROIDS  |  %zu ALIEN INTERCEPTORS INBOUND!",
-                                            wave, simCfg.bodyCount, aliens.size());
-                    bannerColor = {255, 110, 145, 255};
+                if (boss.active) {
+                    if (!boss.warnedWaveClear) {
+                        boss.warnedWaveClear = true;
+                        bannerText = "ALL PLANETS SALVAGED — DESTROY THE ALIEN MOTHERSHIP!";
+                        bannerColor = {255, 95, 70, 255};
+                        bannerTimer = 2.6f;
+                    }
                 } else {
-                    bannerText = TextFormat("WAVE %d — %zu ASTEROIDS IN SECTOR!", wave, simCfg.bodyCount);
-                    bannerColor = {90, 245, 255, 255};
+                    ++wave;
+                    ship.shield = std::min(100.0f, ship.shield + 35.0f);
+                    simCfg.bodyCount = std::min<std::size_t>(18000, 3000 + static_cast<std::size_t>(wave - 1) * 2500);
+                    scene = generateScene(simCfg, distMode);
+                    const int nextCores = std::min(10, 4 + wave);
+                    spawnDataCores(dataCores, scene, simCfg, distMode, nextCores, fxRng);
+                    alienBolts.clear();
+                    spawnAlienSquadron(aliens, scene, simCfg, wave, score, fxRng);
+                    spawnAlienBoss(boss, simCfg, wave, ship, fxRng);
+                    activeAliens = static_cast<int>(aliens.size());
+                    coresRemaining = nextCores;
+                    if (boss.active) {
+                        bannerText = TextFormat("WAVE %d — WARNING: ALIEN MOTHERSHIP DETECTED!", wave);
+                        bannerColor = {255, 85, 70, 255};
+                        cameraShake = std::max(cameraShake, 0.5f);
+                    } else if (wave >= 3 && !aliens.empty()) {
+                        bannerText = TextFormat("WAVE %d — %zu ASTEROIDS  |  %zu ALIEN INTERCEPTORS INBOUND!",
+                                                wave, simCfg.bodyCount, aliens.size());
+                        bannerColor = {255, 110, 145, 255};
+                    } else {
+                        bannerText = TextFormat("WAVE %d — %zu ASTEROIDS IN SECTOR!", wave, simCfg.bodyCount);
+                        bannerColor = {90, 245, 255, 255};
+                    }
+                    bannerTimer = 3.0f;
                 }
-                bannerTimer = 2.8f;
             }
         }
         highScore = std::max(highScore, score);
@@ -2599,6 +3483,16 @@ int main() {
             camera.target = {0.0f, 0.0f, 0.0f};
         }
 
+        if (cameraShake > 0.004f && chaseCamera) {
+            const Vector3 shakeOffset{
+                std::sin(animTime * 71.0f) * cameraShake * 1.4f,
+                std::cos(animTime * 89.0f) * cameraShake * 1.1f,
+                std::sin(animTime * 53.0f) * cameraShake * 1.2f,
+            };
+            camera.position = Vector3Add(camera.position, shakeOffset);
+            camera.target = Vector3Add(camera.target, Vector3Scale(shakeOffset, 0.45f));
+        }
+
         // Render
         BeginDrawing();
         ClearBackground({9, 13, 24, 255});
@@ -2609,6 +3503,20 @@ int main() {
         SetShaderValue(instShader, instFogDensityLoc, &fogDensity, SHADER_UNIFORM_FLOAT);
         SetShaderValue(shipShader, shipViewPosLoc, &camera.position, SHADER_UNIFORM_VEC3);
         SetShaderValue(shipShader, shipFogDensityLoc, &fogDensity, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(planetShader, planetViewPosLoc, &camera.position, SHADER_UNIFORM_VEC3);
+        SetShaderValue(planetShader, planetFogDensityLoc, &fogDensity, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(planetShader, planetTimeLoc, &animTime, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(ringShader, ringViewPosLoc, &camera.position, SHADER_UNIFORM_VEC3);
+        SetShaderValue(ringShader, ringFogDensityLoc, &fogDensity, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(ringShader, ringTimeLoc, &animTime, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(bossHullShader, bossHullViewPosLoc, &camera.position, SHADER_UNIFORM_VEC3);
+        SetShaderValue(bossHullShader, bossHullFogDensityLoc, &fogDensity, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(bossGlowShader, bossGlowViewPosLoc, &camera.position, SHADER_UNIFORM_VEC3);
+        SetShaderValue(bossGlowShader, bossGlowFogDensityLoc, &fogDensity, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(bossGlowShader, bossGlowTimeLoc, &animTime, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(alienShader, alienViewPosLoc, &camera.position, SHADER_UNIFORM_VEC3);
+        SetShaderValue(alienShader, alienFogDensityLoc, &fogDensity, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(alienShader, alienTimeLoc, &animTime, SHADER_UNIFORM_FLOAT);
 
         BeginMode3D(camera);
 
@@ -2636,9 +3544,51 @@ int main() {
                               static_cast<int>(collideTransforms.size()));
         }
 
-        // Draw additive-glowing plasma bolts & sparks
-        if (!bolts.empty() || !sparks.empty()) {
+        // Draw 3D space-dust velocity streaks around the camera for speed perception
+        if (chaseCamera) {
+            constexpr float kBoxHalf = 140.0f;
+            constexpr float kBoxSpan = kBoxHalf * 2.0f;
+            const float shipSpd = Vector3Length(ship.velocity);
+            const float streakTime = std::clamp(0.015f + (shipSpd / 280.0f) * 0.035f, 0.015f, 0.055f);
+            const Vector3 velDir = (shipSpd > 8.0f) ? ship.velocity : Vector3Scale(ship.forward(), 18.0f);
+            const Vector3 streakVec = Vector3Scale(velDir, streakTime);
+            for (const Vector3& baseMote : dustMotes) {
+                auto wrapCoord = [](float val, float center, float span, float half) {
+                    float d = std::fmod(val - center, span);
+                    if (d > half) d -= span;
+                    if (d < -half) d += span;
+                    return center + d;
+                };
+                const Vector3 p{
+                    wrapCoord(baseMote.x, camera.position.x, kBoxSpan, kBoxHalf),
+                    wrapCoord(baseMote.y, camera.position.y, kBoxSpan, kBoxHalf),
+                    wrapCoord(baseMote.z, camera.position.z, kBoxSpan, kBoxHalf),
+                };
+                const float dist = Vector3Distance(p, camera.position);
+                if (dist < 14.0f) {
+                    continue;
+                }
+                const float edgeFade = 1.0f - std::clamp(dist / (kBoxHalf * 1.35f), 0.0f, 1.0f);
+                const unsigned char alpha = static_cast<unsigned char>((70.0f + std::min(shipSpd, 220.0f) * 0.65f) * edgeFade);
+                const Color streakCol = (shiftHeld && IsKeyDown(KEY_W))
+                                            ? Color{150, 235, 255, alpha}
+                                            : Color{185, 210, 240, alpha};
+                DrawLine3D(p, Vector3Subtract(p, streakVec), streakCol);
+            }
+        }
+
+        // Draw additive-glowing plasma bolts, ship trails, sparks & shockwave rings
+        if (!bolts.empty() || !sparks.empty() || !shockRings.empty() || shipTrail.size() > 1) {
             BeginBlendMode(BLEND_ADDITIVE);
+            for (std::size_t t = 1; t < shipTrail.size(); ++t) {
+                const float frac = static_cast<float>(t) / static_cast<float>(shipTrail.size() - 1);
+                const unsigned char wingA = static_cast<unsigned char>(95.0f * frac * frac);
+                const unsigned char engA = static_cast<unsigned char>(165.0f * frac * frac);
+                DrawLine3D(shipTrail[t - 1].leftWing, shipTrail[t].leftWing, {120, 220, 255, wingA});
+                DrawLine3D(shipTrail[t - 1].rightWing, shipTrail[t].rightWing, {120, 220, 255, wingA});
+                DrawCylinderEx(shipTrail[t - 1].engine, shipTrail[t].engine,
+                               0.25f + 0.85f * frac, 0.35f + 1.05f * frac, 5, {95, 215, 255, engA});
+            }
             for (const BlasterBolt& bolt : bolts) {
                 const Vector3 tail = toRayVec(bolt.prevPos);
                 const Vector3 head = toRayVec(bolt.pos);
@@ -2652,10 +3602,18 @@ int main() {
                 c.a = static_cast<unsigned char>(alpha * 255.0f);
                 DrawBillboard(camera, glowTex, sp.pos, 4.5f * alpha + 1.0f, c);
             }
+            for (const ShockRing& sr : shockRings) {
+                const float alpha = std::clamp(sr.life / sr.maxLife, 0.0f, 1.0f);
+                Color c = sr.color;
+                c.a = static_cast<unsigned char>(alpha * 225.0f);
+                DrawCircle3D(sr.pos, sr.radius, sr.axis, sr.angleDeg, c);
+                DrawBillboard(camera, glowTex, sr.pos, sr.radius * 0.85f,
+                              {c.r, c.g, c.b, static_cast<unsigned char>(alpha * 110.0f)});
+            }
             EndBlendMode();
         }
 
-        drawShipModel(ship, &omenModel, hasOmenModel, camera, glowTex);
+        drawShipModel(ship, &omenModel, hasOmenModel, camera, glowTex, animTime);
 
         // Draw Salvage Planets & Enemy Alien Ships + Bolts in Arcade Mode
         if (arcadeMode) {
@@ -2665,35 +3623,47 @@ int main() {
                 }
                 const Vector3 cPos = toRayVec(core.position);
                 const std::size_t typeIdx = static_cast<std::size_t>(std::clamp(core.planetType, 0, 2));
+                const Vector3 rimCol = (typeIdx == 0)
+                                           ? Vector3{0.35f, 0.78f, 1.00f}
+                                           : ((typeIdx == 1) ? Vector3{1.00f, 0.72f, 0.35f}
+                                                             : Vector3{0.55f, 0.92f, 1.00f});
+                SetShaderValue(planetShader, planetRimColorLoc, &rimCol, SHADER_UNIFORM_VEC3);
+
                 const Matrix planetXform = MatrixMultiply(
                     MatrixMultiply(MatrixScale(core.radius, core.radius, core.radius),
-                                   MatrixRotateXYZ({0.18f, core.spin * 0.65f, 0.12f})),
+                                   MatrixRotateXYZ({0.18f, core.spin * 0.48f, 0.12f})),
                     MatrixTranslate(cPos.x, cPos.y, cPos.z));
                 DrawMesh(planetMesh, planetMats[typeIdx], planetXform);
 
                 if (core.hasRing) {
-                    const Color ringCol = (typeIdx == 1) ? Color{235, 200, 140, 175}
-                                                         : Color{150, 230, 255, 175};
-                    DrawCircle3D(cPos, core.radius * 1.48f, {0.25f, 1.0f, 0.2f}, 68.0f, ringCol);
-                    DrawCircle3D(cPos, core.radius * 1.72f, {0.25f, 1.0f, 0.2f}, 68.0f,
-                                 {ringCol.r, ringCol.g, ringCol.b, 110});
+                    ringMat.maps[MATERIAL_MAP_DIFFUSE].color =
+                        (typeIdx == 1) ? Color{235, 200, 145, 205} : Color{155, 230, 255, 195};
+                    const Matrix ringXform = MatrixMultiply(
+                        MatrixMultiply(MatrixScale(core.radius, core.radius, core.radius),
+                                       MatrixRotateXYZ({0.42f, core.spin * 0.25f, -0.28f})),
+                        MatrixTranslate(cPos.x, cPos.y, cPos.z));
+                    rlDisableBackfaceCulling();
+                    DrawMesh(planetRingMesh, ringMat, ringXform);
+                    rlEnableBackfaceCulling();
                 }
 
                 const Color haloCol = (typeIdx == 0)
-                                          ? Color{110, 210, 255, 130}
-                                          : ((typeIdx == 1) ? Color{255, 195, 100, 135}
-                                                            : Color{150, 240, 255, 135});
-                DrawLine3D({cPos.x, cPos.y - 38.0f, cPos.z}, {cPos.x, cPos.y + 38.0f, cPos.z},
-                           {haloCol.r, haloCol.g, haloCol.b, 95});
+                                          ? Color{110, 210, 255, 115}
+                                          : ((typeIdx == 1) ? Color{255, 195, 100, 120}
+                                                            : Color{150, 240, 255, 120});
                 BeginBlendMode(BLEND_ADDITIVE);
-                DrawBillboard(camera, glowTex, cPos, core.radius * 3.1f, haloCol);
+                DrawBillboard(camera, glowTex, cPos, core.radius * 3.0f, haloCol);
                 EndBlendMode();
             }
 
             for (const AlienShip& alien : aliens) {
                 if (alien.alive) {
-                    drawAlienShipModel(alien, &alienModel, hasAlienModel, camera, glowTex);
+                    drawAlienShipModel(alien, &alienModel, hasAlienModel, isAlienUfoGlb, camera, glowTex, animTime);
                 }
+            }
+
+            if (boss.active) {
+                drawAlienBossModel(boss, &bossModel, hasBossModel, camera, glowTex, animTime);
             }
 
             if (!alienBolts.empty()) {
@@ -2701,9 +3671,13 @@ int main() {
                 for (const AlienBolt& ab : alienBolts) {
                     const Vector3 tail = toRayVec(ab.prevPos);
                     const Vector3 head = toRayVec(ab.pos);
-                    DrawCylinderEx(tail, head, 1.65f, 1.65f, 6, {255, 50, 110, 195});
-                    DrawCylinderEx(tail, head, 0.70f, 0.70f, 6, {255, 205, 225, 255});
-                    DrawBillboard(camera, glowTex, head, 9.5f, {255, 65, 125, 225});
+                    const bool isHeavy = (ab.radius > 2.5f);
+                    DrawCylinderEx(tail, head, isHeavy ? 2.85f : 1.65f, isHeavy ? 2.85f : 1.65f, 6,
+                                   isHeavy ? Color{255, 80, 35, 210} : Color{255, 50, 110, 195});
+                    DrawCylinderEx(tail, head, isHeavy ? 1.25f : 0.70f, isHeavy ? 1.25f : 0.70f, 6,
+                                   isHeavy ? Color{255, 235, 190, 255} : Color{255, 205, 225, 255});
+                    DrawBillboard(camera, glowTex, head, isHeavy ? 16.5f : 9.5f,
+                                  isHeavy ? Color{255, 110, 45, 240} : Color{255, 65, 125, 225});
                 }
                 EndBlendMode();
             }
@@ -2757,14 +3731,17 @@ int main() {
             drawAttitudeAndReticle(ship, camera, scene.bodies, collidingFlags, lockedIdx, hitMarkerTimer);
         }
         if (arcadeMode) {
-            drawCoreWaypoints(ship, camera, dataCores, aliens, w, h);
+            drawCoreWaypoints(ship, camera, dataCores, aliens, boss, w, h);
         }
 
         drawCompassTape(ship, scene, distMode, w, chaseCamera, paused,
                         arcadeMode, wave, coresRemaining, static_cast<int>(dataCores.size()));
+        if (arcadeMode) {
+            drawBossHealthBar(boss, w, chaseCamera);
+        }
         drawCombatPanel(w, score, highScore, destroyedCount, activeAliens, combo, comboTimer,
                         ship.fireCooldown, ship.empCooldown, bolts.size());
-        drawProximityRadar(ship, scene, dataCores, aliens, arcadeMode, distMode,
+        drawProximityRadar(ship, scene, dataCores, aliens, boss, arcadeMode, distMode,
                            shipNearby, collidingFlags, lockedIdx, w, h);
 
         if (!compactHud) {
@@ -2780,7 +3757,8 @@ int main() {
 
         if (bannerTimer > 0.0f && !gameOver) {
             const int bw = hudMeasure(bannerText.c_str(), 18);
-            const int by = chaseCamera ? 124 : 144;
+            const int bossOffset = (arcadeMode && boss.active) ? 46 : 0;
+            const int by = (chaseCamera ? 124 : 144) + bossOffset;
             drawHudFrame(w / 2 - bw / 2 - 18, by - 8, bw + 36, 34, bannerColor, 215);
             hudText(bannerText.c_str(), w / 2 - bw / 2, by, 18, bannerColor);
         }
@@ -2811,9 +3789,9 @@ int main() {
             hudText(TextFormat("Final Score: %d   (Best: %d)", score, highScore), mx + 44, my + 78, 20, GOLD);
             hudText(TextFormat("Wave Reached: %d   |   Planets Salvaged: %d", wave, coresSalvaged),
                      mx + 44, my + 114, 18, SKYBLUE);
-            hudText(TextFormat("Asteroids Blasted: %d   |   Aliens Destroyed: %d",
-                                destroyedCount, aliensDestroyed),
-                     mx + 44, my + 144, 18, RAYWHITE);
+            hudText(TextFormat("Asteroids Blasted: %d   |   Aliens: %d   |   Motherships: %d",
+                                destroyedCount, aliensDestroyed, bossesDestroyed),
+                     mx + 34, my + 144, 17, RAYWHITE);
             hudText("[R] Restart Mission     |     [G] Switch to Sandbox Mode",
                      mx + 36, my + 198, 16, Color{140, 245, 195, 255});
         }
@@ -2829,7 +3807,7 @@ int main() {
     if (skyTex.id != 0) {
         UnloadTexture(skyTex);
     }
-    UnloadMaterial(skyMat);
+    releaseMaterial(skyMat);
     UnloadShader(skyShader);
     UnloadMesh(skyMesh);
     if (asteroidTex.id != 0) {
@@ -2840,13 +3818,33 @@ int main() {
     } else {
         UnloadMesh(rockMesh);
     }
+    if (hasBossModel) {
+        UnloadModel(bossModel);
+    } else {
+        UnloadShader(bossHullShader);
+        UnloadShader(bossGlowShader);
+    }
     if (hasAlienModel) {
         UnloadModel(alienModel);
+    } else {
+        UnloadShader(alienShader);
+    }
+    if (alienSkinTex.id != 0) {
+        UnloadTexture(alienSkinTex);
     }
     for (Material& pm : planetMats) {
-        UnloadMaterial(pm);
+        releaseMaterial(pm);
     }
+    for (Texture2D& tex : planetTextures) {
+        if (tex.id != 0) {
+            UnloadTexture(tex);
+        }
+    }
+    releaseMaterial(ringMat);
+    UnloadMesh(planetRingMesh);
     UnloadMesh(planetMesh);
+    UnloadShader(planetShader);
+    UnloadShader(ringShader);
     if (hasOmenModel) {
         UnloadModel(omenModel);
     }
@@ -2856,8 +3854,8 @@ int main() {
         }
     }
     UnloadShader(shipShader);
-    UnloadMaterial(normalMat);
-    UnloadMaterial(collideMat);
+    releaseMaterial(normalMat);
+    releaseMaterial(collideMat);
     UnloadShader(instShader);
     CloseWindow();
     return 0;
