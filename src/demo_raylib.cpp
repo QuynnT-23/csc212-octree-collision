@@ -641,6 +641,13 @@ struct EmpWave {
     std::vector<AABB> queriedBoxes;
 };
 
+struct ShieldHitArc {
+    Vec3 dirFromShip;
+    float timer = 0.0f;
+    float maxTime = 0.55f;
+    bool heavy = false;
+};
+
 template <std::size_t N>
 struct SoundPool {
     std::array<Sound, N> voices{};
@@ -2244,6 +2251,190 @@ void drawCoreWaypoints(const PlayerShip& ship,
     }
 }
 
+bool computeScreenDirToWorld(const Vector3& worldPos,
+                             const Camera3D& camera,
+                             int screenW,
+                             int screenH,
+                             Vector2& outDir) {
+    const Vector3 camFwd = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    const Vector3 camRight = Vector3Normalize(Vector3CrossProduct(camFwd, camera.up));
+    const Vector3 camUp = Vector3Normalize(Vector3CrossProduct(camRight, camFwd));
+
+    const Vector3 toTarget = Vector3Subtract(worldPos, camera.position);
+    const float zProj = Vector3DotProduct(toTarget, camFwd);
+    const float xProj = Vector3DotProduct(toTarget, camRight);
+    const float yProj = Vector3DotProduct(toTarget, camUp);
+
+    const float dx = xProj;
+    const float dy = -yProj;
+    const float len = std::hypot(dx, dy);
+    outDir = (len > 1e-4f) ? Vector2{dx / len, dy / len} : Vector2{0.0f, 1.0f};
+
+    if (zProj > 0.0f) {
+        const Vector2 scr = GetWorldToScreen(worldPos, camera);
+        if (scr.x >= 30.0f && scr.x <= static_cast<float>(screenW) - 30.0f &&
+            scr.y >= 30.0f && scr.y <= static_cast<float>(screenH) - 30.0f) {
+            return false;  // On-screen
+        }
+    }
+    return true;  // Off-screen
+}
+
+void drawHudChevron(Vector2 pos, Vector2 dir, float size, Color fill, Color outline) {
+    const Vector2 perp{-dir.y, dir.x};
+    const Vector2 tip = Vector2Add(pos, Vector2Scale(dir, size));
+    const Vector2 tailCenter = Vector2Subtract(pos, Vector2Scale(dir, size * 0.55f));
+    const Vector2 left = Vector2Subtract(tailCenter, Vector2Scale(perp, size * 0.72f));
+    const Vector2 right = Vector2Add(tailCenter, Vector2Scale(perp, size * 0.72f));
+    const Vector2 notch = Vector2Subtract(pos, Vector2Scale(dir, size * 0.15f));
+
+    DrawTriangle(tip, left, notch, fill);
+    DrawTriangle(tip, notch, right, fill);
+    DrawLineEx(left, tip, 1.5f, outline);
+    DrawLineEx(tip, right, 1.5f, outline);
+}
+
+void drawOffscreenIndicators(const PlayerShip& ship,
+                             const Camera3D& camera,
+                             const std::vector<DataCore>& cores,
+                             const std::vector<AlienShip>& aliens,
+                             const AlienBoss& boss,
+                             float animTime,
+                             int screenW,
+                             int screenH) {
+    const Vector2 center{static_cast<float>(screenW) * 0.5f, static_cast<float>(screenH) * 0.5f};
+    const float rx = std::min(static_cast<float>(screenW) * 0.34f, 410.0f);
+    const float ry = std::min(static_cast<float>(screenH) * 0.31f, 270.0f);
+    const float pulse = 0.78f + 0.22f * std::sin(animTime * 6.5f);
+
+    auto placeOnRing = [center, rx, ry](Vector2 dir) -> Vector2 {
+        return {center.x + dir.x * rx, center.y + dir.y * ry};
+    };
+
+    auto drawLabelInward = [](Vector2 anchor, Vector2 dir, const char* text, int fontSize, Color col) {
+        const int tw = hudMeasure(text, fontSize);
+        const Vector2 inward{anchor.x - dir.x * 26.0f, anchor.y - dir.y * 22.0f};
+        const int tx = static_cast<int>(inward.x) - tw / 2;
+        const int ty = static_cast<int>(inward.y) - fontSize / 2;
+        hudText(text, tx, ty, fontSize, col);
+    };
+
+    // 1. Off-screen Salvage Planets (highlight nearest with label, others as crisp pips)
+    int nearestPlanetIdx = -1;
+    float nearestPlanetDist = 1e30f;
+    for (std::size_t i = 0; i < cores.size(); ++i) {
+        if (cores[i].collected) {
+            continue;
+        }
+        Vector2 dir{};
+        if (computeScreenDirToWorld(toRayVec(cores[i].position), camera, screenW, screenH, dir)) {
+            const float d = Vector3Distance(ship.position, toRayVec(cores[i].position));
+            if (d < nearestPlanetDist) {
+                nearestPlanetDist = d;
+                nearestPlanetIdx = static_cast<int>(i);
+            }
+        }
+    }
+    for (std::size_t i = 0; i < cores.size(); ++i) {
+        if (cores[i].collected) {
+            continue;
+        }
+        Vector2 dir{};
+        if (!computeScreenDirToWorld(toRayVec(cores[i].position), camera, screenW, screenH, dir)) {
+            continue;
+        }
+        const Vector2 pos = placeOnRing(dir);
+        const bool isNearest = (static_cast<int>(i) == nearestPlanetIdx);
+        const Color goldFill{255, 210, 65, isNearest ? static_cast<unsigned char>(225 * pulse) : static_cast<unsigned char>(135)};
+        const Color goldEdge{255, 240, 170, isNearest ? static_cast<unsigned char>(245) : static_cast<unsigned char>(165)};
+        drawHudChevron(pos, dir, isNearest ? 11.5f : 7.5f, goldFill, goldEdge);
+        if (isNearest) {
+            drawLabelInward(pos, dir, TextFormat("PLANET %.0fu", nearestPlanetDist), 12, GOLD);
+        }
+    }
+
+    // 2. Off-screen Alien Interceptors (closest 6 chevrons, label closest 2)
+    struct OffscreenThreat {
+        float dist;
+        Vector2 dir;
+    };
+    std::vector<OffscreenThreat> threats;
+    for (const AlienShip& alien : aliens) {
+        if (!alien.alive) {
+            continue;
+        }
+        Vector2 dir{};
+        if (computeScreenDirToWorld(toRayVec(alien.position), camera, screenW, screenH, dir)) {
+            threats.push_back({Vector3Distance(ship.position, toRayVec(alien.position)), dir});
+        }
+    }
+    std::sort(threats.begin(), threats.end(), [](const OffscreenThreat& a, const OffscreenThreat& b) {
+        return a.dist < b.dist;
+    });
+    const std::size_t maxShown = std::min<std::size_t>(threats.size(), 6);
+    for (std::size_t i = 0; i < maxShown; ++i) {
+        const Vector2 pos = placeOnRing(threats[i].dir);
+        const Color alienFill{255, 70, 130, static_cast<unsigned char>(215 * pulse)};
+        const Color alienEdge{255, 165, 195, 240};
+        drawHudChevron(pos, threats[i].dir, (i < 2) ? 11.5f : 8.5f, alienFill, alienEdge);
+        if (i < 2) {
+            drawLabelInward(pos, threats[i].dir, TextFormat("UFO %.0fu", threats[i].dist), 12, {255, 110, 155, 240});
+        }
+    }
+
+    // 3. Off-screen Wave 5+ Mothership Boss
+    if (boss.active) {
+        Vector2 dir{};
+        if (computeScreenDirToWorld(toRayVec(boss.position), camera, screenW, screenH, dir)) {
+            const Vector2 pos = placeOnRing(dir);
+            const float dist = Vector3Distance(ship.position, toRayVec(boss.position));
+            const Color bossFill{255, 75, 55, static_cast<unsigned char>(235 * pulse)};
+            const Color bossEdge{255, 200, 135, 250};
+            drawHudChevron(pos, dir, 15.0f, bossFill, bossEdge);
+            drawHudChevron(Vector2Subtract(pos, Vector2Scale(dir, 9.0f)), dir, 10.0f,
+                           {255, 140, 65, static_cast<unsigned char>(190 * pulse)}, bossEdge);
+            drawLabelInward(Vector2Subtract(pos, Vector2Scale(dir, 6.0f)), dir,
+                            TextFormat("BOSS %.0fu", dist), 13, {255, 120, 90, 255});
+        }
+    }
+}
+
+void drawShieldHitArcs(const std::vector<ShieldHitArc>& hitArcs,
+                       const Camera3D& camera,
+                       int screenW,
+                       int screenH) {
+    if (hitArcs.empty()) {
+        return;
+    }
+    const Vector3 camFwd = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    const Vector3 camRight = Vector3Normalize(Vector3CrossProduct(camFwd, camera.up));
+    const Vector3 camUp = Vector3Normalize(Vector3CrossProduct(camRight, camFwd));
+    const Vector2 center{static_cast<float>(screenW) * 0.5f, static_cast<float>(screenH) * 0.5f};
+
+    for (const ShieldHitArc& arc : hitArcs) {
+        const Vector3 d = toRayVec(arc.dirFromShip);
+        const float dx = Vector3DotProduct(d, camRight);
+        const float dy = -Vector3DotProduct(d, camUp);
+        const float dz = Vector3DotProduct(d, camFwd);
+        const float len = std::hypot(dx, dy);
+        // If hit head-on, show top arc; if hit from dead behind, show bottom arc
+        const Vector2 scrDir = (len > 0.08f)
+                                   ? Vector2{dx / len, dy / len}
+                                   : Vector2{0.0f, (dz >= 0.0f) ? -1.0f : 1.0f};
+        const float angleDeg = std::atan2(scrDir.y, scrDir.x) * RAD2DEG;
+        const float frac = std::clamp(arc.timer / std::max(0.01f, arc.maxTime), 0.0f, 1.0f);
+        const float span = arc.heavy ? 36.0f : 25.0f;
+
+        const unsigned char glowAlpha = static_cast<unsigned char>(115.0f * frac);
+        const unsigned char coreAlpha = static_cast<unsigned char>(235.0f * frac);
+        const Color glowCol = arc.heavy ? Color{255, 70, 45, glowAlpha} : Color{255, 75, 130, glowAlpha};
+        const Color coreCol = arc.heavy ? Color{255, 95, 65, coreAlpha} : Color{255, 105, 165, coreAlpha};
+
+        DrawRing(center, 100.0f, 122.0f, angleDeg - span, angleDeg + span, 14, glowCol);
+        DrawRing(center, 107.0f, 116.0f, angleDeg - span * 0.85f, angleDeg + span * 0.85f, 14, coreCol);
+    }
+}
+
 void drawBossHealthBar(const AlienBoss& boss, int screenW, bool chaseCamera) {
     if (!boss.active) {
         return;
@@ -2539,6 +2730,7 @@ int main() {
     std::vector<BlasterBolt> bolts;
     std::vector<SparkParticle> sparks;
     std::vector<ShockRing> shockRings;
+    std::vector<ShieldHitArc> shieldHitArcs;
     std::vector<ShipTrailSample> shipTrail;
     float shipTrailTimer = 0.0f;
     float animTime = 0.0f;
@@ -2888,6 +3080,7 @@ int main() {
             aliens.clear();
             sparks.clear();
             shockRings.clear();
+            shieldHitArcs.clear();
             shipTrail.clear();
             empWave.timer = 0.0f;
             resetShip(ship, scene);
@@ -2968,6 +3161,7 @@ int main() {
             aliens.clear();
             sparks.clear();
             shockRings.clear();
+            shieldHitArcs.clear();
             shipTrail.clear();
             empWave.timer = 0.0f;
             resetShip(ship, scene);
@@ -3288,6 +3482,15 @@ int main() {
                 ++i;
             }
         }
+        for (std::size_t i = 0; i < shieldHitArcs.size();) {
+            shieldHitArcs[i].timer -= dt;
+            if (shieldHitArcs[i].timer <= 0.0f) {
+                shieldHitArcs[i] = shieldHitArcs.back();
+                shieldHitArcs.pop_back();
+            } else {
+                ++i;
+            }
+        }
 
         // Ship proximity & hull collision check
         const Vec3 shipPos = toVec3(ship.position);
@@ -3296,6 +3499,7 @@ int main() {
         queryActiveRegion(solver, radarBox, octree, grid32, grid64, scene.bodies, shipNearby);
 
         bool hitThisFrame = false;
+        Vec3 hitSourcePos = shipPos;
         float nearestHazardDist = 999.0f;
         for (uint32_t idx : shipNearby) {
             const Body& b = scene.bodies[idx];
@@ -3316,6 +3520,7 @@ int main() {
                 };
                 ship.velocity = {n.x * 65.0f, n.y * 65.0f, n.z * 65.0f};
                 hitThisFrame = true;
+                hitSourcePos = b.position;
             }
         }
         if (arcadeMode && boss.active && !hitThisFrame) {
@@ -3336,6 +3541,7 @@ int main() {
                 };
                 ship.velocity = {n.x * 85.0f, n.y * 85.0f, n.z * 85.0f};
                 hitThisFrame = true;
+                hitSourcePos = boss.position;
             }
         }
         if (hitThisFrame && ship.impactTimer <= 0.0f) {
@@ -3344,6 +3550,10 @@ int main() {
             cameraShake = std::max(cameraShake, 0.75f);
             spawnExplosionSparks(sparks, shipPos, fxRng, 14);
             shockRings.push_back({ship.position, {0.2f, 1.0f, 0.3f}, 30.0f, 5.0f, 24.0f, 0.28f, 0.28f, {255, 80, 90, 235}});
+            const Vec3 hitDiff = hitSourcePos - shipPos;
+            const float hitLen = hitDiff.length();
+            const Vec3 hitDir = (hitLen > 1e-4f) ? (hitDiff / hitLen) : toVec3(ship.forward());
+            shieldHitArcs.push_back({hitDir, 0.55f, 0.55f, true});
             sfx.playShieldHit();
             if (arcadeMode && ship.invulnTimer <= 0.0f && !gameOver) {
                 ship.shield = std::max(0.0f, ship.shield - 20.0f);
@@ -3713,6 +3923,9 @@ int main() {
                 if (segmentHitsSphere(ab.prevPos, ab.pos, shipPos, ship.radius + ab.radius)) {
                     spawnExplosionSparks(sparks, shipPos, fxRng, 12);
                     cameraShake = std::max(cameraShake, 0.55f);
+                    const float boltLen = ab.vel.length();
+                    const Vec3 boltDir = (boltLen > 1e-4f) ? (ab.vel * (-1.0f / boltLen)) : toVec3(ship.forward());
+                    shieldHitArcs.push_back({boltDir, 0.55f, 0.55f, ab.radius > 2.5f});
                     sfx.playShieldHit();
                     if (ship.invulnTimer <= 0.0f) {
                         const float dmg = (ab.radius > 2.5f) ? 16.0f : 12.0f;
@@ -4150,6 +4363,12 @@ int main() {
         }
         if (arcadeMode) {
             drawCoreWaypoints(ship, camera, dataCores, aliens, boss, w, h);
+            if (chaseCamera && !gameOver) {
+                drawOffscreenIndicators(ship, camera, dataCores, aliens, boss, animTime, w, h);
+            }
+        }
+        if (!gameOver) {
+            drawShieldHitArcs(shieldHitArcs, camera, w, h);
         }
 
         drawCompassTape(ship, scene, distMode, w, chaseCamera, paused,
