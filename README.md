@@ -42,7 +42,7 @@ make clean         # Remove build artifacts
 - `Mouse`: Pitch & steer ship (or orbit camera in Sector Orbit view); `L`: Toggle mouse cursor lock
 - `W`/`S`, `A`/`D`, `Up`/`Down`, `Q`/`E`, `Shift`: Fly ship (`R` reset, `P` pause)
 - `Space` / Left Click: Fire twin wing-tip plasma bolts (`X` / Right Click: EMP shockwave)
-- `L`: Toggle direct mouse-flight lock (`K` / `1`-`5`: cycle Omen starfighter skins, `G`: Arcade/Sandbox mode)
+- `L`: Toggle direct mouse-flight lock (`K` / `1`-`5`: cycle Omen starfighter skins, `G`: Arcade/Sandbox mode, `U`: Mute/unmute synth SFX)
 
 ### Rendering Notes
 - Rocks, ship, planets and aliens share a lit shader with distance fog toward the deep-space haze colour, a soft fresnel rim light, and a molten glow (instead of a flat red fill) for colliding asteroids.

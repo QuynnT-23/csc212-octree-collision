@@ -625,6 +625,7 @@ struct AlienBoss {
     float orbitPhase = 0.0f;
     bool active = false;
     bool warnedWaveClear = false;
+    bool phaseTwoAlerted = false;
 
     Vector3 forward() const {
         const float cp = std::cos(pitch);
@@ -638,6 +639,383 @@ struct EmpWave {
     float duration = 0.65f;
     float maxRadius = 165.0f;
     std::vector<AABB> queriedBoxes;
+};
+
+template <std::size_t N>
+struct SoundPool {
+    std::array<Sound, N> voices{};
+    std::size_t next = 0;
+    float baseVolume = 0.5f;
+    bool valid = false;
+
+    void load(const std::vector<int16_t>& samples, unsigned int sampleRate, float volume) {
+        if (samples.empty()) {
+            return;
+        }
+        Wave wave{};
+        wave.frameCount = static_cast<unsigned int>(samples.size());
+        wave.sampleRate = sampleRate;
+        wave.sampleSize = 16;
+        wave.channels = 1;
+        wave.data = const_cast<int16_t*>(samples.data());
+
+        voices[0] = LoadSoundFromWave(wave);
+        if (!IsSoundValid(voices[0])) {
+            return;
+        }
+        baseVolume = volume;
+        SetSoundVolume(voices[0], volume);
+        for (std::size_t i = 1; i < N; ++i) {
+            voices[i] = LoadSoundAlias(voices[0]);
+            SetSoundVolume(voices[i], volume);
+        }
+        valid = true;
+    }
+
+    void play(float pitch = 1.0f, float volScale = 1.0f) {
+        if (!valid) {
+            return;
+        }
+        Sound& v = voices[next];
+        next = (next + 1) % N;
+        SetSoundPitch(v, pitch);
+        SetSoundVolume(v, std::clamp(baseVolume * volScale, 0.0f, 1.0f));
+        PlaySound(v);
+    }
+
+    void unload() {
+        if (!valid) {
+            return;
+        }
+        for (std::size_t i = 1; i < N; ++i) {
+            UnloadSoundAlias(voices[i]);
+        }
+        UnloadSound(voices[0]);
+        valid = false;
+    }
+};
+
+struct SoundBank {
+    static constexpr unsigned int kSampleRate = 44100;
+    bool ready = false;
+    bool muted = false;
+
+    SoundPool<6> blaster;
+    SoundPool<4> asteroidPop;
+    SoundPool<4> hitTick;
+    SoundPool<3> alienDestroy;
+    SoundPool<2> bossDestroy;
+    SoundPool<2> empPulse;
+    SoundPool<3> planetSalvage;
+    SoundPool<2> waveClear;
+    SoundPool<2> bossAlert;
+    SoundPool<3> shieldHit;
+    SoundPool<4> alienLaser;
+    SoundPool<1> gameOver;
+
+    template <typename Fn>
+    static std::vector<int16_t> synth(float durationSec, Fn&& fn) {
+        const std::size_t count = static_cast<std::size_t>(std::max(1.0f, durationSec * static_cast<float>(kSampleRate)));
+        std::vector<int16_t> pcm(count, 0);
+        const float dt = 1.0f / static_cast<float>(kSampleRate);
+        const float attackSec = 0.004f;
+        for (std::size_t i = 0; i < count; ++i) {
+            const float t = static_cast<float>(i) * dt;
+            const float u = static_cast<float>(i) / static_cast<float>(count);
+            float env = 1.0f;
+            if (t < attackSec) {
+                env = t / attackSec;
+            }
+            if (u > 0.92f) {
+                env *= (1.0f - u) / 0.08f;
+            }
+            const float s = std::clamp(fn(i, t, u, dt) * env, -1.0f, 1.0f);
+            pcm[i] = static_cast<int16_t>(s * 30000.0f);
+        }
+        return pcm;
+    }
+
+    void init() {
+        if (!IsAudioDeviceReady()) {
+            return;
+        }
+        SetMasterVolume(0.75f);
+        constexpr float kTwoPi = 6.2831853f;
+
+        // 1. Twin Plasma Blaster: crisp downward FM laser chirp
+        {
+            float ph = 0.0f;
+            float ph2 = 0.0f;
+            blaster.load(synth(0.115f, [&](std::size_t, float, float u, float dt) {
+                const float freq = 210.0f + 960.0f * std::exp(-u * 6.5f);
+                ph += kTwoPi * freq * dt;
+                ph2 += kTwoPi * (freq * 2.0f) * dt;
+                const float decay = std::exp(-u * 5.2f);
+                return (std::sin(ph) * 0.72f + std::sin(ph2) * 0.22f) * decay * 0.55f;
+            }), kSampleRate, 0.28f);
+        }
+
+        // 2. Asteroid Shatter: low-passed crunch noise + sub thump
+        {
+            uint32_t rng = 0x13579BDFu;
+            float lp = 0.0f;
+            float ph = 0.0f;
+            asteroidPop.load(synth(0.22f, [&](std::size_t, float, float u, float dt) {
+                rng = rng * 1664525u + 1013904223u;
+                const float white = static_cast<float>(static_cast<int32_t>(rng >> 16) - 32768) / 32768.0f;
+                lp += (white - lp) * (0.28f * (1.0f - 0.65f * u));
+                const float freq = 52.0f + 115.0f * std::exp(-u * 7.0f);
+                ph += kTwoPi * freq * dt;
+                const float thump = std::sin(ph) * std::exp(-u * 6.5f);
+                const float crackle = lp * std::exp(-u * 5.0f);
+                return (crackle * 0.68f + thump * 0.52f) * 0.65f;
+            }), kSampleRate, 0.36f);
+        }
+
+        // 3. Armor Hit Tick (UFO / Mothership non-lethal ping)
+        {
+            float ph = 0.0f;
+            hitTick.load(synth(0.065f, [&](std::size_t, float, float u, float dt) {
+                const float freq = 480.0f + 420.0f * (1.0f - u);
+                ph += kTwoPi * freq * dt;
+                return std::sin(ph) * std::exp(-u * 7.5f) * 0.48f;
+            }), kSampleRate, 0.26f);
+        }
+
+        // 4. Alien Interceptor Explosion: sci-fi power-down + crunch
+        {
+            uint32_t rng = 0xCAFEBABEu;
+            float lp = 0.0f;
+            float ph = 0.0f;
+            alienDestroy.load(synth(0.44f, [&](std::size_t, float, float u, float dt) {
+                rng = rng * 1664525u + 1013904223u;
+                const float white = static_cast<float>(static_cast<int32_t>(rng >> 16) - 32768) / 32768.0f;
+                lp += (white - lp) * 0.18f;
+                const float freq = 62.0f + 390.0f * std::exp(-u * 4.5f);
+                ph += kTwoPi * freq * dt;
+                const float synthDrop = (std::sin(ph) + 0.35f * std::sin(ph * 1.5f)) * std::exp(-u * 3.8f);
+                const float boom = lp * std::exp(-u * 3.2f);
+                return (synthDrop * 0.48f + boom * 0.62f) * 0.72f;
+            }), kSampleRate, 0.48f);
+        }
+
+        // 5. Mothership Boss Detonation: deep multi-stage sub-bass & rumble
+        {
+            uint32_t rng = 0xDEADBEEFu;
+            float lp = 0.0f;
+            float ph = 0.0f;
+            bossDestroy.load(synth(0.95f, [&](std::size_t, float t, float u, float dt) {
+                rng = rng * 1664525u + 1013904223u;
+                const float white = static_cast<float>(static_cast<int32_t>(rng >> 16) - 32768) / 32768.0f;
+                lp += (white - lp) * 0.11f;
+                const float freq = 28.0f + 95.0f * std::exp(-u * 3.5f);
+                ph += kTwoPi * freq * dt;
+                const float pulse = 0.7f + 0.3f * std::sin(t * 28.0f);
+                const float sub = std::sin(ph) * std::exp(-u * 2.4f);
+                const float roar = lp * pulse * std::exp(-u * 2.1f);
+                return (sub * 0.60f + roar * 0.65f) * 0.80f;
+            }), kSampleRate, 0.65f);
+        }
+
+        // 6. EMP Shockwave: brief rising charge + deep repulsor drop + shimmer
+        {
+            float ph = 0.0f;
+            float shimPh = 0.0f;
+            empPulse.load(synth(0.56f, [&](std::size_t, float, float u, float dt) {
+                const float freq = (u < 0.12f)
+                    ? (260.0f + 760.0f * (u / 0.12f))
+                    : (40.0f + 340.0f * std::exp(-(u - 0.12f) * 5.5f));
+                ph += kTwoPi * freq * dt;
+                shimPh += kTwoPi * (680.0f - 280.0f * u) * dt;
+                const float body = std::sin(ph) * std::exp(-std::max(0.0f, u - 0.10f) * 3.4f);
+                const float shimmer = std::sin(shimPh) * 0.20f * std::exp(-u * 4.5f);
+                return (body * 0.68f + shimmer) * 0.72f;
+            }), kSampleRate, 0.55f);
+        }
+
+        // 7. Salvage Planet Chime: bright C-major ascending arpeggio
+        {
+            static constexpr float kNotes[4] = {523.25f, 659.25f, 783.99f, 1046.50f};
+            std::array<float, 4> ph{};
+            planetSalvage.load(synth(0.52f, [&](std::size_t, float t, float, float dt) {
+                float mix = 0.0f;
+                for (int n = 0; n < 4; ++n) {
+                    const float onset = static_cast<float>(n) * 0.065f;
+                    if (t >= onset) {
+                        const float lt = t - onset;
+                        ph[static_cast<std::size_t>(n)] += kTwoPi * kNotes[n] * dt;
+                        const float env = std::min(1.0f, lt / 0.008f) * std::exp(-lt * 6.8f);
+                        const float osc = std::sin(ph[static_cast<std::size_t>(n)]) * 0.75f +
+                                          std::sin(ph[static_cast<std::size_t>(n)] * 2.0f) * 0.18f;
+                        mix += osc * env;
+                    }
+                }
+                return mix * 0.36f;
+            }), kSampleRate, 0.44f);
+        }
+
+        // 8. Wave Clear Fanfare
+        {
+            static constexpr float kNotes[4] = {440.0f, 554.37f, 659.25f, 880.0f};
+            std::array<float, 4> ph{};
+            waveClear.load(synth(0.62f, [&](std::size_t, float t, float, float dt) {
+                float mix = 0.0f;
+                for (int n = 0; n < 4; ++n) {
+                    const float onset = static_cast<float>(n) * 0.085f;
+                    if (t >= onset) {
+                        const float lt = t - onset;
+                        ph[static_cast<std::size_t>(n)] += kTwoPi * kNotes[n] * dt;
+                        const float env = std::min(1.0f, lt / 0.01f) * std::exp(-lt * 5.2f);
+                        mix += std::sin(ph[static_cast<std::size_t>(n)]) * env;
+                    }
+                }
+                return mix * 0.35f;
+            }), kSampleRate, 0.42f);
+        }
+
+        // 9. Mothership Warning Klaxon (Wave 5+ spawn & Phase II)
+        {
+            float ph = 0.0f;
+            bossAlert.load(synth(0.72f, [&](std::size_t, float t, float u, float dt) {
+                const bool highPulse = std::fmod(t, 0.24f) < 0.12f;
+                const float freq = highPulse ? 360.0f : 255.0f;
+                ph += kTwoPi * freq * dt;
+                const float env = (0.55f + 0.45f * std::sin(t * 26.0f)) * (1.0f - 0.35f * u);
+                const float tone = std::sin(ph) * 0.7f + std::sin(ph * 2.0f) * 0.22f;
+                return tone * env * 0.48f;
+            }), kSampleRate, 0.45f);
+        }
+
+        // 10. Player Shield / Hull Impact
+        {
+            uint32_t rng = 0x55AA3311u;
+            float lp = 0.0f;
+            float ph = 0.0f;
+            shieldHit.load(synth(0.28f, [&](std::size_t, float, float u, float dt) {
+                rng = rng * 1664525u + 1013904223u;
+                const float white = static_cast<float>(static_cast<int32_t>(rng >> 16) - 32768) / 32768.0f;
+                lp += (white - lp) * 0.22f;
+                const float freq = 42.0f + 125.0f * std::exp(-u * 8.0f);
+                ph += kTwoPi * freq * dt;
+                const float thud = std::sin(ph) * std::exp(-u * 5.5f);
+                const float zap = lp * std::exp(-u * 6.5f);
+                return (thud * 0.65f + zap * 0.45f) * 0.72f;
+            }), kSampleRate, 0.48f);
+        }
+
+        // 11. Alien Interceptor Laser Zap
+        {
+            float ph = 0.0f;
+            alienLaser.load(synth(0.14f, [&](std::size_t, float t, float u, float dt) {
+                const float freq = (320.0f + 560.0f * (1.0f - u)) + 90.0f * std::sin(t * 95.0f);
+                ph += kTwoPi * freq * dt;
+                return (std::sin(ph) * 0.7f + std::sin(ph * 1.5f) * 0.25f) * std::exp(-u * 5.0f) * 0.50f;
+            }), kSampleRate, 0.24f);
+        }
+
+        // 12. Game Over Power-Down
+        {
+            float ph = 0.0f;
+            gameOver.load(synth(0.75f, [&](std::size_t, float, float u, float dt) {
+                const float freq = 55.0f + 260.0f * std::exp(-u * 3.2f);
+                ph += kTwoPi * freq * dt;
+                return (std::sin(ph) * 0.72f + std::sin(ph * 0.5f) * 0.28f) * std::exp(-u * 2.2f) * 0.58f;
+            }), kSampleRate, 0.52f);
+        }
+
+        ready = true;
+    }
+
+    void setMuted(bool m) {
+        muted = m;
+        if (ready) {
+            SetMasterVolume(muted ? 0.0f : 0.75f);
+        }
+    }
+
+    void playBlaster(std::mt19937& rng) {
+        if (!ready || muted) return;
+        std::uniform_real_distribution<float> pitchDist(0.95f, 1.06f);
+        blaster.play(pitchDist(rng), 1.0f);
+    }
+
+    void playAsteroidPop(std::mt19937& rng) {
+        if (!ready || muted) return;
+        std::uniform_real_distribution<float> pitchDist(0.86f, 1.15f);
+        asteroidPop.play(pitchDist(rng), 1.0f);
+    }
+
+    void playHitTick(std::mt19937& rng) {
+        if (!ready || muted) return;
+        std::uniform_real_distribution<float> pitchDist(0.94f, 1.08f);
+        hitTick.play(pitchDist(rng), 1.0f);
+    }
+
+    void playAlienDestroy(std::mt19937& rng) {
+        if (!ready || muted) return;
+        std::uniform_real_distribution<float> pitchDist(0.92f, 1.08f);
+        alienDestroy.play(pitchDist(rng), 1.0f);
+    }
+
+    void playBossDestroy() {
+        if (!ready || muted) return;
+        bossDestroy.play(1.0f, 1.0f);
+    }
+
+    void playEmpPulse() {
+        if (!ready || muted) return;
+        empPulse.play(1.0f, 1.0f);
+    }
+
+    void playPlanetSalvage() {
+        if (!ready || muted) return;
+        planetSalvage.play(1.0f, 1.0f);
+    }
+
+    void playWaveClear() {
+        if (!ready || muted) return;
+        waveClear.play(1.0f, 1.0f);
+    }
+
+    void playBossAlert() {
+        if (!ready || muted) return;
+        bossAlert.play(1.0f, 1.0f);
+    }
+
+    void playShieldHit() {
+        if (!ready || muted) return;
+        shieldHit.play(1.0f, 1.0f);
+    }
+
+    void playAlienLaser(float distToPlayer) {
+        if (!ready || muted) return;
+        const float atten = std::clamp(1.0f - distToPlayer / 750.0f, 0.15f, 1.0f);
+        alienLaser.play(1.0f, atten);
+    }
+
+    void playGameOver() {
+        if (!ready || muted) return;
+        gameOver.play(1.0f, 1.0f);
+    }
+
+    void shutdown() {
+        if (!ready) {
+            return;
+        }
+        blaster.unload();
+        asteroidPop.unload();
+        hitTick.unload();
+        alienDestroy.unload();
+        bossDestroy.unload();
+        empPulse.unload();
+        planetSalvage.unload();
+        waveClear.unload();
+        bossAlert.unload();
+        shieldHit.unload();
+        alienLaser.unload();
+        gameOver.unload();
+        ready = false;
+    }
 };
 
 Vec3 toVec3(Vector3 v) { return {v.x, v.y, v.z}; }
@@ -975,6 +1353,7 @@ void spawnAlienBoss(AlienBoss& boss,
     boss.orbitPhase = angle;
     boss.active = true;
     boss.warnedWaveClear = false;
+    boss.phaseTwoAlerted = false;
 }
 
 void drawAlienBossModel(const AlienBoss& boss,
@@ -1375,7 +1754,8 @@ void drawSolverPanel(SolverKind solver,
                      bool chaseCamera,
                      bool showWireframes,
                      bool highlightCollisions,
-                     bool paused) {
+                     bool paused,
+                     bool audioOn) {
     const int x = 16;
     const int y = 16;
     const int w = 456;
@@ -1446,7 +1826,8 @@ void drawSolverPanel(SolverKind solver,
                         highlightCollisions ? "ON" : "OFF"),
              x + 12, y + 188, 15, Color{170, 210, 245, 255});
 
-    hudText("HUD [C]: Full  |  Mouse [L]  |  Pause [P]  |  Reset [R]",
+    hudText(TextFormat("HUD [C] | Mouse [L] | Audio [U]: %s | Pause [P]",
+                        audioOn ? "ON" : "MUTED"),
              x + 12, y + 213, 14, {140, 160, 185, 255});
 }
 
@@ -2121,6 +2502,10 @@ int main() {
     SetTargetFPS(0);  // Uncapped so broad-phase CPU speed differences show directly in FPS
     DisableCursor();
 
+    InitAudioDevice();
+    SoundBank sfx;
+    sfx.init();
+
     SimulationConfig simCfg;
     simCfg.bodyCount = 3000;
     simCfg.clusterCount = 4;
@@ -2532,6 +2917,12 @@ int main() {
         if (IsKeyPressed(KEY_C)) {
             compactHud = !compactHud;
         }
+        if (IsKeyPressed(KEY_U)) {
+            sfx.setMuted(!sfx.muted);
+            bannerText = sfx.muted ? "AUDIO MUTED [U]" : "AUDIO ENABLED [U]";
+            bannerColor = sfx.muted ? LIGHTGRAY : SKYBLUE;
+            bannerTimer = 1.4f;
+        }
         if (IsKeyPressed(KEY_L)) {
             mouseLocked = !mouseLocked;
             if (mouseLocked) {
@@ -2699,6 +3090,7 @@ int main() {
             ship.fireCooldown = 0.11f;
             ship.muzzleFlashTimer = 0.06f;
             cameraShake = std::max(cameraShake, 0.08f);
+            sfx.playBlaster(fxRng);
         }
 
         // Broad-phase benchmarked live per frame
@@ -2813,8 +3205,14 @@ int main() {
                     bannerText = TextFormat("MOTHERSHIP DESTROYED! +%d  (+45%% SHIELD)", bossBonus);
                     bannerColor = GOLD;
                     bannerTimer = 2.6f;
+                    sfx.playBossDestroy();
                 } else {
                     shockRings.push_back({toRayVec(hitPt), {0.0f, 1.0f, 0.2f}, 30.0f, 3.0f, 18.0f, 0.20f, 0.20f, {255, 95, 130, 220}});
+                    sfx.playHitTick(fxRng);
+                    if (!boss.phaseTwoAlerted && boss.hp * 100 <= boss.maxHp * 65) {
+                        boss.phaseTwoAlerted = true;
+                        sfx.playBossAlert();
+                    }
                 }
 
                 bolts[i] = bolts.back();
@@ -2836,8 +3234,10 @@ int main() {
                     ++aliensDestroyed;
                     cameraShake = std::max(cameraShake, 0.45f);
                     shockRings.push_back({toRayVec(alien.position), {0.3f, 1.0f, 0.2f}, 25.0f, 4.0f, 36.0f, 0.42f, 0.42f, {255, 80, 170, 255}});
+                    sfx.playAlienDestroy(fxRng);
                 } else {
                     shockRings.push_back({toRayVec(alien.position), {0.0f, 1.0f, 0.0f}, 0.0f, 3.0f, 16.0f, 0.22f, 0.22f, {120, 255, 195, 220}});
+                    sfx.playHitTick(fxRng);
                 }
 
                 bolts[i] = bolts.back();
@@ -2849,6 +3249,7 @@ int main() {
                 Body& hitBody = scene.bodies[static_cast<std::size_t>(hitIdx)];
                 spawnExplosionSparks(sparks, hitBody.position, fxRng, 14);
                 shockRings.push_back({toRayVec(hitBody.position), {0.2f, 0.9f, 0.4f}, 45.0f, 2.5f, hitBody.radius * 4.5f + 10.0f, 0.30f, 0.30f, {255, 175, 75, 235}});
+                sfx.playAsteroidPop(fxRng);
                 respawnAsteroid(hitBody, static_cast<std::size_t>(hitIdx), scene, simCfg, distMode, fxRng);
                 score += 100 * combo;
                 combo = std::min(16, combo + 1);
@@ -2943,11 +3344,13 @@ int main() {
             cameraShake = std::max(cameraShake, 0.75f);
             spawnExplosionSparks(sparks, shipPos, fxRng, 14);
             shockRings.push_back({ship.position, {0.2f, 1.0f, 0.3f}, 30.0f, 5.0f, 24.0f, 0.28f, 0.28f, {255, 80, 90, 235}});
+            sfx.playShieldHit();
             if (arcadeMode && ship.invulnTimer <= 0.0f && !gameOver) {
                 ship.shield = std::max(0.0f, ship.shield - 20.0f);
                 ship.invulnTimer = 0.75f;
                 if (ship.shield <= 0.0f) {
                     gameOver = true;
+                    sfx.playGameOver();
                 }
             }
         }
@@ -2960,6 +3363,7 @@ int main() {
             empWave.timer = empWave.duration;
             cameraShake = std::max(cameraShake, 0.55f);
             empWave.queriedBoxes.clear();
+            sfx.playEmpPulse();
 
             const Vec3 empExt{empWave.maxRadius, empWave.maxRadius, empWave.maxRadius};
             const AABB empBox{shipPos - empExt, shipPos + empExt};
@@ -2998,6 +3402,7 @@ int main() {
                             combo = std::min(16, combo + 1);
                             comboTimer = 2.8f;
                             ++aliensDestroyed;
+                            sfx.playAlienDestroy(fxRng);
                         }
                     }
                 }
@@ -3020,6 +3425,10 @@ int main() {
                             cameraShake = std::max(cameraShake, 1.0f);
                             shockRings.push_back({toRayVec(boss.position), {0.2f, 1.0f, 0.2f}, 20.0f, 10.0f, 110.0f, 0.65f, 0.65f, GOLD});
                             shockRings.push_back({toRayVec(boss.position), {0.9f, 0.3f, 0.1f}, 68.0f, 8.0f, 88.0f, 0.52f, 0.52f, {255, 70, 110, 255}});
+                            sfx.playBossDestroy();
+                        } else if (!boss.phaseTwoAlerted && boss.hp * 100 <= boss.maxHp * 65) {
+                            boss.phaseTwoAlerted = true;
+                            sfx.playBossAlert();
                         }
                     }
                 }
@@ -3189,6 +3598,7 @@ int main() {
                         const Vec3 muzzle = alien.position + dirToPlayer * (alien.radius + 2.0f);
                         alienBolts.push_back({muzzle, muzzle, dirToPlayer * 310.0f, 2.4f, 2.0f});
                         alien.fireCooldown = alienFireDelay(fxRng);
+                        sfx.playAlienLaser(dist);
                     }
                 }
             }
@@ -3258,6 +3668,7 @@ int main() {
                         alienBolts.push_back({tPos, tPos, aimDir * 290.0f, 3.2f, 3.2f});
                     }
                     boss.fireCooldown = (boss.hp * 100 <= boss.maxHp * 65) ? 1.45f : 1.95f;
+                    sfx.playAlienLaser(pDist);
                 }
 
                 // Phase II (< 65% HP): 5-bolt spread fan & occasional interceptor escort launch
@@ -3271,6 +3682,7 @@ int main() {
                         alienBolts.push_back({nose, nose, spread * 270.0f, 3.4f, 3.0f});
                     }
                     boss.volleyCooldown = 6.0f;
+                    sfx.playAlienLaser(pDist * 0.7f);
                 }
                 if (boss.hp * 100 <= boss.maxHp * 65 && boss.summonCooldown <= 0.0f && activeAliens < 10) {
                     AlienShip escort;
@@ -3301,6 +3713,7 @@ int main() {
                 if (segmentHitsSphere(ab.prevPos, ab.pos, shipPos, ship.radius + ab.radius)) {
                     spawnExplosionSparks(sparks, shipPos, fxRng, 12);
                     cameraShake = std::max(cameraShake, 0.55f);
+                    sfx.playShieldHit();
                     if (ship.invulnTimer <= 0.0f) {
                         const float dmg = (ab.radius > 2.5f) ? 16.0f : 12.0f;
                         ship.shield = std::max(0.0f, ship.shield - dmg);
@@ -3308,6 +3721,7 @@ int main() {
                         ship.impactTimer = 0.35f;
                         if (ship.shield <= 0.0f) {
                             gameOver = true;
+                            sfx.playGameOver();
                         }
                     }
                     alienBolts[i] = alienBolts.back();
@@ -3343,6 +3757,7 @@ int main() {
                     bannerText = TextFormat("PLANET SALVAGED! +%d  (+20%% SHIELD)", 500 * wave);
                     bannerColor = GOLD;
                     bannerTimer = 1.8f;
+                    sfx.playPlanetSalvage();
                 } else {
                     ++coresRemaining;
                 }
@@ -3372,13 +3787,16 @@ int main() {
                         bannerText = TextFormat("WAVE %d — WARNING: ALIEN MOTHERSHIP DETECTED!", wave);
                         bannerColor = {255, 85, 70, 255};
                         cameraShake = std::max(cameraShake, 0.5f);
+                        sfx.playBossAlert();
                     } else if (wave >= 3 && !aliens.empty()) {
                         bannerText = TextFormat("WAVE %d — %zu ASTEROIDS  |  %zu ALIEN INTERCEPTORS INBOUND!",
                                                 wave, simCfg.bodyCount, aliens.size());
                         bannerColor = {255, 110, 145, 255};
+                        sfx.playWaveClear();
                     } else {
                         bannerText = TextFormat("WAVE %d — %zu ASTEROIDS IN SECTOR!", wave, simCfg.bodyCount);
                         bannerColor = {90, 245, 255, 255};
+                        sfx.playWaveClear();
                     }
                     bannerTimer = 3.0f;
                 }
@@ -3746,7 +4164,7 @@ int main() {
 
         if (!compactHud) {
             drawSolverPanel(solver, distMode, simCfg.bodyCount, buildMs, queryMs, stats, pairs.size(),
-                            chaseCamera, showWireframes, highlightCollisions, paused);
+                            chaseCamera, showWireframes, highlightCollisions, paused, !sfx.muted);
             drawShipTelemetryPanel(ship, simCfg.worldBounds, nearestHazardDist, boosting,
                                    arcadeMode, activeSkin, h);
             drawControlsBar(w, h);
@@ -3857,6 +4275,10 @@ int main() {
     releaseMaterial(normalMat);
     releaseMaterial(collideMat);
     UnloadShader(instShader);
+    sfx.shutdown();
+    if (IsAudioDeviceReady()) {
+        CloseAudioDevice();
+    }
     CloseWindow();
     return 0;
 }
