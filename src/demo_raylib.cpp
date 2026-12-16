@@ -464,6 +464,7 @@ struct PlayerShip {
     float muzzleFlashTimer = 0.0f;
     float fireCooldown = 0.0f;
     float empCooldown = 0.0f;
+    float missileCooldown = 0.0f;
     int hullHits = 0;
 
     Vector3 forward() const {
@@ -648,6 +649,46 @@ struct ShieldHitArc {
     bool heavy = false;
 };
 
+enum class MissileTargetKind {
+    Asteroid,
+    Alien,
+    Boss,
+};
+
+struct MissileTarget {
+    MissileTargetKind kind = MissileTargetKind::Asteroid;
+    std::size_t index = 0;
+    Vec3 pos;
+};
+
+struct HomingMissile {
+    Vec3 prevPos;
+    Vec3 pos;
+    Vec3 vel;
+    MissileTargetKind targetKind = MissileTargetKind::Asteroid;
+    std::size_t targetIdx = 0;
+    float life = 3.2f;
+    float launchCoast = 0.14f;
+    std::array<Vector3, 12> trail{};
+    int trailCount = 0;
+    float trailTimer = 0.0f;
+};
+
+enum class PowerUpKind {
+    Overdrive,
+    EmpReset,
+    ScoreSurge,
+};
+
+struct PowerUp {
+    Vec3 position;
+    Vec3 velocity;
+    PowerUpKind kind = PowerUpKind::Overdrive;
+    float life = 24.0f;
+    float spin = 0.0f;
+    float radius = 5.5f;
+};
+
 template <std::size_t N>
 struct SoundPool {
     std::array<Sound, N> voices{};
@@ -719,6 +760,8 @@ struct SoundBank {
     SoundPool<3> shieldHit;
     SoundPool<4> alienLaser;
     SoundPool<1> gameOver;
+    SoundPool<2> missileLaunch;
+    SoundPool<3> powerupPickup;
 
     template <typename Fn>
     static std::vector<int16_t> synth(float durationSec, Fn&& fn) {
@@ -930,6 +973,41 @@ struct SoundBank {
             }), kSampleRate, 0.52f);
         }
 
+        // 13. Homing Salvo Missile Launch (pneumatic pop + rocket whoosh)
+        {
+            uint32_t rng = 0x77119933u;
+            float lp = 0.0f;
+            float ph = 0.0f;
+            missileLaunch.load(synth(0.32f, [&](std::size_t, float, float u, float dt) {
+                rng = rng * 1664525u + 1013904223u;
+                const float white = static_cast<float>(static_cast<int32_t>(rng >> 16) - 32768) / 32768.0f;
+                lp += (white - lp) * (0.22f + 0.25f * (1.0f - u));
+                const float freq = 140.0f + 620.0f * std::exp(-u * 8.0f);
+                ph += kTwoPi * freq * dt;
+                return (std::sin(ph) * 0.45f * std::exp(-u * 6.0f) + lp * 0.60f * std::exp(-u * 3.2f)) * 0.72f;
+            }), kSampleRate, 0.46f);
+        }
+
+        // 14. Power-Up Pickup Chime (bright synth power chord)
+        {
+            static constexpr float kNotes[3] = {587.33f, 880.0f, 1174.66f};
+            std::array<float, 3> ph{};
+            powerupPickup.load(synth(0.36f, [&](std::size_t, float t, float, float dt) {
+                float mix = 0.0f;
+                for (int n = 0; n < 3; ++n) {
+                    const float onset = static_cast<float>(n) * 0.045f;
+                    if (t >= onset) {
+                        const float lt = t - onset;
+                        ph[static_cast<std::size_t>(n)] += kTwoPi * kNotes[n] * dt;
+                        const float env = std::min(1.0f, lt / 0.006f) * std::exp(-lt * 7.5f);
+                        mix += (std::sin(ph[static_cast<std::size_t>(n)]) * 0.7f +
+                                std::sin(ph[static_cast<std::size_t>(n)] * 2.0f) * 0.2f) * env;
+                    }
+                }
+                return mix * 0.38f;
+            }), kSampleRate, 0.45f);
+        }
+
         ready = true;
     }
 
@@ -1005,6 +1083,16 @@ struct SoundBank {
         gameOver.play(1.0f, 1.0f);
     }
 
+    void playMissileLaunch() {
+        if (!ready || muted) return;
+        missileLaunch.play(1.0f, 1.0f);
+    }
+
+    void playPowerupPickup() {
+        if (!ready || muted) return;
+        powerupPickup.play(1.0f, 1.0f);
+    }
+
     void shutdown() {
         if (!ready) {
             return;
@@ -1021,6 +1109,8 @@ struct SoundBank {
         shieldHit.unload();
         alienLaser.unload();
         gameOver.unload();
+        missileLaunch.unload();
+        powerupPickup.unload();
         ready = false;
     }
 };
@@ -1092,6 +1182,54 @@ void spawnExplosionSparks(std::vector<SparkParticle>& sparks,
             kPalette[i % 3],
         });
     }
+}
+
+Color powerUpColor(PowerUpKind kind) {
+    switch (kind) {
+        case PowerUpKind::Overdrive:
+            return {80, 240, 255, 255};
+        case PowerUpKind::EmpReset:
+            return {85, 255, 185, 255};
+        case PowerUpKind::ScoreSurge:
+            return {255, 210, 65, 255};
+    }
+    return WHITE;
+}
+
+const char* powerUpLabel(PowerUpKind kind) {
+    switch (kind) {
+        case PowerUpKind::Overdrive:
+            return "OVERDRIVE";
+        case PowerUpKind::EmpReset:
+            return "EMP +SHIELD";
+        case PowerUpKind::ScoreSurge:
+            return "2X SCORE";
+    }
+    return "";
+}
+
+void spawnPowerUp(std::vector<PowerUp>& powerUps,
+                  const Vec3& origin,
+                  std::mt19937& rng,
+                  bool fromAlien) {
+    if (powerUps.size() >= 18) {
+        return;
+    }
+    std::uniform_real_distribution<float> chance(0.0f, 1.0f);
+    if (chance(rng) > (fromAlien ? 0.55f : 0.045f)) {
+        return;
+    }
+    std::uniform_int_distribution<int> kindDist(0, 2);
+    std::uniform_real_distribution<float> velDist(-10.0f, 10.0f);
+    const PowerUpKind kind = static_cast<PowerUpKind>(kindDist(rng));
+    powerUps.push_back({
+        origin,
+        {velDist(rng), velDist(rng), velDist(rng)},
+        kind,
+        24.0f,
+        0.0f,
+        5.5f,
+    });
 }
 
 void respawnAsteroid(Body& b,
@@ -1440,6 +1578,7 @@ void resetShip(PlayerShip& ship, const SimulationScene& scene) {
     ship.muzzleFlashTimer = 0.0f;
     ship.fireCooldown = 0.0f;
     ship.empCooldown = 0.0f;
+    ship.missileCooldown = 0.0f;
 }
 
 void updateShip(PlayerShip& ship,
@@ -1516,6 +1655,9 @@ void updateShip(PlayerShip& ship,
     }
     if (ship.empCooldown > 0.0f) {
         ship.empCooldown = std::max(0.0f, ship.empCooldown - dt);
+    }
+    if (ship.missileCooldown > 0.0f) {
+        ship.missileCooldown = std::max(0.0f, ship.missileCooldown - dt);
     }
 }
 
@@ -1847,9 +1989,13 @@ void drawCombatPanel(int screenW,
                      float comboTimer,
                      float fireCooldown,
                      float empCooldown,
+                     float missileCooldown,
+                     std::size_t missileTargetCount,
+                     float overdriveTimer,
+                     float scoreSurgeTimer,
                      std::size_t activeBolts) {
     const int w = 264;
-    const int h = 166;
+    const int h = 194;
     const int x = screenW - w - 16;
     const int y = 16;
 
@@ -1880,12 +2026,13 @@ void drawCombatPanel(int screenW,
     // Combo decay timer bar (max 2.5s)
     drawProgressBar(x + 12, y + 90, w - 24, 7, comboTimer / 2.5f, comboCol, {20, 30, 48, 220});
 
-    // Blaster cadence readiness bar (max cooldown 0.11s)
-    const float readyFrac = 1.0f - std::clamp(fireCooldown / 0.11f, 0.0f, 1.0f);
+    // Blaster cadence readiness bar
+    const float maxFireCd = (overdriveTimer > 0.0f) ? 0.055f : 0.11f;
+    const float readyFrac = 1.0f - std::clamp(fireCooldown / maxFireCd, 0.0f, 1.0f);
     hudText(TextFormat("BLASTER %s  |  Bolts: %zu",
                         (fireCooldown <= 0.005f) ? "RDY" : "CYC",
                         activeBolts),
-             x + 12, y + 106, 14, LIGHTGRAY);
+             x + 12, y + 106, 14, (overdriveTimer > 0.0f) ? Color{80, 245, 255, 255} : LIGHTGRAY);
     drawProgressBar(x + 188, y + 109, w - 200, 8, readyFrac, {90, 245, 255, 255}, {20, 30, 48, 220});
 
     // EMP shockwave readiness bar (max cooldown 5.5s)
@@ -1897,6 +2044,31 @@ void drawCombatPanel(int screenW,
     drawProgressBar(x + 168, y + 137, w - 180, 8, empFrac,
                     empReady ? Color{90, 255, 210, 255} : Color{70, 130, 175, 220},
                     {20, 30, 48, 220});
+
+    // Multi-lock Salvo Missiles readiness bar (max cooldown 3.5s)
+    constexpr float kMissileMaxCd = 3.5f;
+    const float misFrac = 1.0f - std::clamp(missileCooldown / kMissileMaxCd, 0.0f, 1.0f);
+    const bool misReady = (missileCooldown <= 0.01f);
+    hudText(misReady ? TextFormat("SALVO [T/MMB]: %zu LOCK", missileTargetCount)
+                     : TextFormat("SALVO [T/MMB]: %.1fs", missileCooldown),
+             x + 12, y + 162, 14, misReady ? Color{255, 195, 70, 255} : GRAY);
+    drawProgressBar(x + 178, y + 165, w - 190, 8, misFrac,
+                    misReady ? Color{255, 195, 70, 255} : Color{135, 105, 65, 220},
+                    {20, 30, 48, 220});
+
+    // Active Power-Up buff pills just below combat panel
+    int buffY = y + h + 8;
+    if (overdriveTimer > 0.0f) {
+        drawHudFrame(x, buffY, w, 30, {80, 240, 255, 235}, 185);
+        hudText(TextFormat("OVERDRIVE  %.1fs", overdriveTimer), x + 10, buffY + 7, 14, {90, 245, 255, 255});
+        drawProgressBar(x + 148, buffY + 10, w - 160, 9, overdriveTimer / 8.0f, {80, 240, 255, 255}, {20, 30, 48, 220});
+        buffY += 36;
+    }
+    if (scoreSurgeTimer > 0.0f) {
+        drawHudFrame(x, buffY, w, 30, GOLD, 185);
+        hudText(TextFormat("2X SCORE   %.1fs", scoreSurgeTimer), x + 10, buffY + 7, 14, GOLD);
+        drawProgressBar(x + 148, buffY + 10, w - 160, 9, scoreSurgeTimer / 10.0f, GOLD, {20, 30, 48, 220});
+    }
 }
 
 void drawCompassTape(const PlayerShip& ship,
@@ -2435,6 +2607,56 @@ void drawShieldHitArcs(const std::vector<ShieldHitArc>& hitArcs,
     }
 }
 
+void drawMultiLockDiamonds(const std::vector<MissileTarget>& targets,
+                           const std::vector<PowerUp>& powerUps,
+                           const PlayerShip& ship,
+                           const Camera3D& camera,
+                           bool missileReady,
+                           int screenW,
+                           int screenH) {
+    const Vector3 camFwd = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+
+    if (missileReady) {
+        for (std::size_t i = 0; i < targets.size(); ++i) {
+            const Vector3 tWorld = toRayVec(targets[i].pos);
+            if (Vector3DotProduct(Vector3Subtract(tWorld, camera.position), camFwd) <= 0.0f) {
+                continue;
+            }
+            const Vector2 scr = GetWorldToScreen(tWorld, camera);
+            if (scr.x < 24.0f || scr.x > static_cast<float>(screenW) - 24.0f ||
+                scr.y < 24.0f || scr.y > static_cast<float>(screenH) - 24.0f) {
+                continue;
+            }
+            const Color col = (targets[i].kind == MissileTargetKind::Asteroid)
+                                  ? Color{255, 195, 75, 200}
+                                  : Color{255, 120, 75, 235};
+            DrawPolyLines(scr, 4, 15.0f, 0.0f, col);
+            hudText(TextFormat("M%zu", i + 1), static_cast<int>(scr.x) - 8,
+                    static_cast<int>(scr.y) - 25, 12, col);
+        }
+    }
+
+    for (const PowerUp& pu : powerUps) {
+        const Vector3 pWorld = toRayVec(pu.position);
+        if (Vector3DotProduct(Vector3Subtract(pWorld, camera.position), camFwd) <= 0.0f) {
+            continue;
+        }
+        const float dist = Vector3Distance(ship.position, pWorld);
+        if (dist > 320.0f) {
+            continue;
+        }
+        const Vector2 scr = GetWorldToScreen(pWorld, camera);
+        if (scr.x < 24.0f || scr.x > static_cast<float>(screenW) - 24.0f ||
+            scr.y < 24.0f || scr.y > static_cast<float>(screenH) - 24.0f) {
+            continue;
+        }
+        const Color col = powerUpColor(pu.kind);
+        DrawPolyLines(scr, 4, 12.0f, 45.0f, col);
+        hudText(TextFormat("%s %.0fu", powerUpLabel(pu.kind), dist),
+                static_cast<int>(scr.x) + 14, static_cast<int>(scr.y) - 6, 12, col);
+    }
+}
+
 void drawBossHealthBar(const AlienBoss& boss, int screenW, bool chaseCamera) {
     if (!boss.active) {
         return;
@@ -2461,6 +2683,7 @@ void drawProximityRadar(const PlayerShip& ship,
                         const std::vector<DataCore>& cores,
                         const std::vector<AlienShip>& aliens,
                         const AlienBoss& boss,
+                        const std::vector<PowerUp>& powerUps,
                         bool arcadeMode,
                         DistributionMode distMode,
                         const std::vector<uint32_t>& shipNearby,
@@ -2613,6 +2836,20 @@ void drawProximityRadar(const PlayerShip& ship,
         }
     }
 
+    for (const PowerUp& pu : powerUps) {
+        const float dx = pu.position.x - ship.position.x;
+        const float dz = pu.position.z - ship.position.z;
+        const float localRight = dx * rightX + dz * rightZ;
+        const float localFwd = dx * fwdX + dz * fwdZ;
+        const float len = std::sqrt(localRight * localRight + localFwd * localFwd);
+        if (len > 1e-3f && len <= kRadarRange * 2.2f) {
+            const float rPlot = std::min(scopeRadius - 4.0f, (len / kRadarRange) * scopeRadius);
+            const float bx = static_cast<float>(cx) + (localRight / len) * rPlot;
+            const float by = static_cast<float>(cy) - (localFwd / len) * rPlot;
+            DrawPoly({bx, by}, 4, 3.8f, 0.0f, powerUpColor(pu.kind));
+        }
+    }
+
     // Center ship triangle
     DrawTriangle(
         {static_cast<float>(cx), static_cast<float>(cy - 5)},
@@ -2624,25 +2861,36 @@ void drawProximityRadar(const PlayerShip& ship,
 }
 
 void drawControlsBar(int screenW, int screenH) {
-    const char* text = "Mouse Look | L Cursor | WASD Fly | Q/E Elev | LMB/Space Fire | X/RMB EMP | K Skin | G Mode | R Reset";
-    const int textW = hudMeasure(text, 14);
+    const char* row1 = "WASD Fly | Q/E Elev | Shift Boost | Mouse (L) | LMB/Space Fire | T/MMB Missiles | X/RMB EMP";
+    const char* row2 = "U Audio | K/1-5 Skin | G Mode | TAB Solver | M Scatter | V Grid | C HUD | P Pause | R Reset";
+    const int fontSize = 13;
+    const int w1 = hudMeasure(row1, fontSize);
+    const int w2 = hudMeasure(row2, fontSize);
     const int padX = 16;
-    const int barW = textW + padX * 2;
-    const int barH = 28;
-    const int x = screenW / 2 - barW / 2;
+    const int barW = std::max(w1, w2) + padX * 2;
+    const int barH = 48;
+    const int gapLeft = 322;
+    const int gapRight = screenW - 230;
     const int y = screenH - barH - 16;
 
-    // Only draw centered bar if it won't collide with the bottom-left and bottom-right panels
-    if (x > 322 && (x + barW) < (screenW - 230)) {
-        drawHudFrame(x, y, barW, barH, {75, 125, 185, 200}, 190);
-        hudText(text, x + padX, y + 7, 14, LIGHTGRAY);
-    } else if (screenW > 640) {
-        const char* compact = "Mouse Look | L Cursor | WASD Fly | LMB Fire | X EMP | TAB Solver";
-        const int cw = hudMeasure(compact, 13);
-        const int cx = screenW / 2 - (cw + 20) / 2;
-        if (cx > 320 && (cx + cw + 20) < (screenW - 228)) {
-            drawHudFrame(cx, y, cw + 20, barH, {75, 125, 185, 200}, 190);
-            hudText(compact, cx + 10, y + 7, 13, LIGHTGRAY);
+    if (gapRight - gapLeft >= barW) {
+        int x = screenW / 2 - barW / 2;
+        if (x < gapLeft) x = gapLeft;
+        if (x + barW > gapRight) x = gapRight - barW;
+        drawHudFrame(x, y, barW, barH, {75, 125, 185, 200}, 195);
+        hudText(row1, x + (barW - w1) / 2, y + 7, fontSize, {215, 232, 250, 255});
+        hudText(row2, x + (barW - w2) / 2, y + 26, fontSize, {165, 195, 225, 245});
+    } else if (gapRight - gapLeft >= 360) {
+        const char* c1 = "WASD Fly | LMB Fire | T/MMB Missiles | X/RMB EMP";
+        const char* c2 = "U Audio | K Skin | G Mode | TAB Solver | R Reset";
+        const int cw1 = hudMeasure(c1, 12);
+        const int cw2 = hudMeasure(c2, 12);
+        const int cbW = std::max(cw1, cw2) + 20;
+        if (gapRight - gapLeft >= cbW) {
+            const int cx = (gapLeft + gapRight - cbW) / 2;
+            drawHudFrame(cx, y, cbW, barH, {75, 125, 185, 200}, 195);
+            hudText(c1, cx + (cbW - cw1) / 2, y + 7, 12, {215, 232, 250, 255});
+            hudText(c2, cx + (cbW - cw2) / 2, y + 26, 12, {165, 195, 225, 245});
         }
     }
 }
@@ -2737,8 +2985,14 @@ int main() {
     float cameraShake = 0.0f;
     std::vector<uint32_t> boltCandidates;
     std::vector<uint32_t> empCandidates;
+    std::vector<uint32_t> missileCandidates;
+    std::vector<HomingMissile> missiles;
+    std::vector<MissileTarget> missileTargets;
+    std::vector<PowerUp> powerUps;
     std::vector<DataCore> dataCores;
     EmpWave empWave;
+    float overdriveTimer = 0.0f;
+    float scoreSurgeTimer = 0.0f;
 
     // 180 local 3D space-dust motes that wrap seamlessly around the camera for velocity streaks
     std::vector<Vector3> dustMotes;
@@ -3076,6 +3330,8 @@ int main() {
                                                                  : DistributionMode::Clustered;
             scene = generateScene(simCfg, distMode);
             bolts.clear();
+            missiles.clear();
+            powerUps.clear();
             alienBolts.clear();
             aliens.clear();
             sparks.clear();
@@ -3157,6 +3413,8 @@ int main() {
             }
             scene = generateScene(simCfg, distMode);
             bolts.clear();
+            missiles.clear();
+            powerUps.clear();
             alienBolts.clear();
             aliens.clear();
             sparks.clear();
@@ -3175,6 +3433,8 @@ int main() {
             coresSalvaged = 0;
             combo = 1;
             comboTimer = 0.0f;
+            overdriveTimer = 0.0f;
+            scoreSurgeTimer = 0.0f;
             gameOver = false;
             spawnDataCores(dataCores, scene, simCfg, distMode, 5, fxRng);
             bannerText = arcadeMode ? "WAVE 1: SALVAGE ALL PLANETS IN THE SECTOR" : "SANDBOX RESET";
@@ -3265,6 +3525,13 @@ int main() {
         if (empWave.timer > 0.0f) {
             empWave.timer = std::max(0.0f, empWave.timer - dt);
         }
+        if (overdriveTimer > 0.0f) {
+            overdriveTimer = std::max(0.0f, overdriveTimer - dt);
+        }
+        if (scoreSurgeTimer > 0.0f) {
+            scoreSurgeTimer = std::max(0.0f, scoreSurgeTimer - dt);
+        }
+        const int scoreMult = (scoreSurgeTimer > 0.0f) ? 2 : 1;
 
         // Fire twin wing-tip plasma bolts (Space or Left Mouse Button)
         if (!gameOver &&
@@ -3274,14 +3541,15 @@ int main() {
             const Vector3 right = Vector3Normalize(ship.right());
             const Vector3 aimPoint = Vector3Add(ship.position, Vector3Scale(fwd, 240.0f));
             const Vector3 shipTail = Vector3Add(ship.position, Vector3Scale(fwd, -3.0f));
+            const float boltSpeed = (overdriveTimer > 0.0f) ? 680.0f : 560.0f;
 
             for (int side : {-1, 1}) {
                 const Vector3 muzzle = Vector3Add(shipTail, Vector3Scale(right, static_cast<float>(side) * 5.6f));
                 const Vector3 dir = Vector3Normalize(Vector3Subtract(aimPoint, muzzle));
-                const Vector3 boltVel = Vector3Add(Vector3Scale(dir, 560.0f), ship.velocity);
+                const Vector3 boltVel = Vector3Add(Vector3Scale(dir, boltSpeed), ship.velocity);
                 bolts.push_back({toVec3(muzzle), toVec3(muzzle), toVec3(boltVel), 1.8f, 2.2f});
             }
-            ship.fireCooldown = 0.11f;
+            ship.fireCooldown = (overdriveTimer > 0.0f) ? 0.055f : 0.11f;
             ship.muzzleFlashTimer = 0.06f;
             cameraShake = std::max(cameraShake, 0.08f);
             sfx.playBlaster(fxRng);
@@ -3384,13 +3652,13 @@ int main() {
                 boss.hp -= 1;
                 boss.hitFlash = 0.14f;
                 hitMarkerTimer = 0.16f;
-                score += 25 * combo;
+                score += 25 * combo * scoreMult;
                 const Vec3 hitPt = bolt.pos;
                 spawnExplosionSparks(sparks, hitPt, fxRng, (boss.hp <= 0) ? 55 : 10);
                 if (boss.hp <= 0) {
                     boss.active = false;
                     ++bossesDestroyed;
-                    const int bossBonus = 2500 * wave;
+                    const int bossBonus = 2500 * wave * scoreMult;
                     score += bossBonus;
                     ship.shield = std::min(100.0f, ship.shield + 45.0f);
                     cameraShake = std::max(cameraShake, 1.0f);
@@ -3422,12 +3690,13 @@ int main() {
                 spawnExplosionSparks(sparks, alien.position, fxRng, alien.hp <= 0 ? 28 : 12);
                 if (alien.hp <= 0) {
                     alien.alive = false;
-                    score += 350 * combo;
+                    score += 350 * combo * scoreMult;
                     combo = std::min(16, combo + 1);
                     comboTimer = 2.8f;
                     ++aliensDestroyed;
                     cameraShake = std::max(cameraShake, 0.45f);
                     shockRings.push_back({toRayVec(alien.position), {0.3f, 1.0f, 0.2f}, 25.0f, 4.0f, 36.0f, 0.42f, 0.42f, {255, 80, 170, 255}});
+                    spawnPowerUp(powerUps, alien.position, fxRng, true);
                     sfx.playAlienDestroy(fxRng);
                 } else {
                     shockRings.push_back({toRayVec(alien.position), {0.0f, 1.0f, 0.0f}, 0.0f, 3.0f, 16.0f, 0.22f, 0.22f, {120, 255, 195, 220}});
@@ -3443,9 +3712,10 @@ int main() {
                 Body& hitBody = scene.bodies[static_cast<std::size_t>(hitIdx)];
                 spawnExplosionSparks(sparks, hitBody.position, fxRng, 14);
                 shockRings.push_back({toRayVec(hitBody.position), {0.2f, 0.9f, 0.4f}, 45.0f, 2.5f, hitBody.radius * 4.5f + 10.0f, 0.30f, 0.30f, {255, 175, 75, 235}});
+                spawnPowerUp(powerUps, hitBody.position, fxRng, false);
                 sfx.playAsteroidPop(fxRng);
                 respawnAsteroid(hitBody, static_cast<std::size_t>(hitIdx), scene, simCfg, distMode, fxRng);
-                score += 100 * combo;
+                score += 100 * combo * scoreMult;
                 combo = std::min(16, combo + 1);
                 comboTimer = 2.5f;
                 hitMarkerTimer = 0.16f;
@@ -3608,10 +3878,11 @@ int main() {
                             alien.alive = false;
                             spawnExplosionSparks(sparks, alien.position, fxRng, 26);
                             shockRings.push_back({toRayVec(alien.position), {0.3f, 1.0f, 0.2f}, 25.0f, 4.0f, 36.0f, 0.42f, 0.42f, {255, 80, 170, 255}});
-                            score += 350 * combo;
+                            score += 350 * combo * scoreMult;
                             combo = std::min(16, combo + 1);
                             comboTimer = 2.8f;
                             ++aliensDestroyed;
+                            spawnPowerUp(powerUps, alien.position, fxRng, true);
                             sfx.playAlienDestroy(fxRng);
                         }
                     }
@@ -3629,7 +3900,7 @@ int main() {
                         if (boss.hp <= 0) {
                             boss.active = false;
                             ++bossesDestroyed;
-                            const int bossBonus = 2500 * wave;
+                            const int bossBonus = 2500 * wave * scoreMult;
                             score += bossBonus;
                             ship.shield = std::min(100.0f, ship.shield + 45.0f);
                             cameraShake = std::max(cameraShake, 1.0f);
@@ -3644,7 +3915,7 @@ int main() {
                 }
             }
             if (repelled > 0 || aliensShocked > 0) {
-                score += std::min(1500, repelled * 10 + aliensShocked * 150);
+                score += std::min(1500, repelled * 10 + aliensShocked * 150) * scoreMult;
                 highScore = std::max(highScore, score);
             }
 
@@ -3963,11 +4234,12 @@ int main() {
                 if (Vec3::distanceSq(shipPos, core.position) <= collectR * collectR) {
                     core.collected = true;
                     ++coresSalvaged;
-                    score += 500 * wave;
+                    const int coreBonus = 500 * wave * scoreMult;
+                    score += coreBonus;
                     ship.shield = std::min(100.0f, ship.shield + 20.0f);
                     spawnExplosionSparks(sparks, core.position, fxRng, 22);
                     shockRings.push_back({toRayVec(core.position), {0.1f, 1.0f, 0.1f}, 18.0f, core.radius, core.radius * 3.8f, 0.45f, 0.45f, GOLD});
-                    bannerText = TextFormat("PLANET SALVAGED! +%d  (+20%% SHIELD)", 500 * wave);
+                    bannerText = TextFormat("PLANET SALVAGED! +%d  (+20%% SHIELD)", coreBonus);
                     bannerColor = GOLD;
                     bannerTimer = 1.8f;
                     sfx.playPlanetSalvage();
@@ -3992,6 +4264,7 @@ int main() {
                     const int nextCores = std::min(10, 4 + wave);
                     spawnDataCores(dataCores, scene, simCfg, distMode, nextCores, fxRng);
                     alienBolts.clear();
+                    missiles.clear();
                     spawnAlienSquadron(aliens, scene, simCfg, wave, score, fxRng);
                     spawnAlienBoss(boss, simCfg, wave, ship, fxRng);
                     activeAliens = static_cast<int>(aliens.size());
@@ -4015,6 +4288,296 @@ int main() {
                 }
             }
         }
+        // Update & magnetically collect Power-Up Drops
+        for (std::size_t i = 0; i < powerUps.size();) {
+            PowerUp& pu = powerUps[i];
+            pu.life -= dt;
+            pu.spin += dt * 3.2f;
+            if (pu.life <= 0.0f) {
+                powerUps[i] = powerUps.back();
+                powerUps.pop_back();
+                continue;
+            }
+            const Vec3 toShip = shipPos - pu.position;
+            const float dSq = toShip.lengthSq();
+            if (dSq < 70.0f * 70.0f && dSq > 1e-4f) {
+                const float d = std::sqrt(dSq);
+                pu.velocity += (toShip / d) * (360.0f * dt);
+            }
+            pu.velocity = pu.velocity * std::exp(-2.2f * dt);
+            pu.position += pu.velocity * dt;
+
+            const float pickupR = ship.radius + pu.radius + 4.5f;
+            if (!gameOver && dSq <= pickupR * pickupR) {
+                const Color pCol = powerUpColor(pu.kind);
+                spawnExplosionSparks(sparks, pu.position, fxRng, 18);
+                shockRings.push_back({toRayVec(pu.position), {0.0f, 1.0f, 0.2f}, 20.0f, 3.0f, 24.0f, 0.36f, 0.36f, pCol});
+                sfx.playPowerupPickup();
+                if (pu.kind == PowerUpKind::Overdrive) {
+                    overdriveTimer = 8.0f;
+                    bannerText = "OVERDRIVE — 2X BLASTER FIRE RATE (8s)!";
+                } else if (pu.kind == PowerUpKind::EmpReset) {
+                    ship.empCooldown = 0.0f;
+                    ship.shield = std::min(100.0f, ship.shield + 15.0f);
+                    bannerText = "EMP RECHARGED + 15% SHIELD!";
+                } else {
+                    scoreSurgeTimer = 10.0f;
+                    bannerText = "2X SCORE SURGE ACTIVE (10s)!";
+                }
+                bannerColor = pCol;
+                bannerTimer = 1.9f;
+                powerUps[i] = powerUps.back();
+                powerUps.pop_back();
+                continue;
+            }
+            ++i;
+        }
+
+        // Multi-Lock Homing Micro-Missiles scan & salvo launch ([T] or Middle Mouse Button)
+        missileTargets.clear();
+        if (chaseCamera && !gameOver) {
+            constexpr std::size_t kMaxMissileLocks = 6;
+            const Vec3 fwd = toVec3(ship.forward());
+
+            if (arcadeMode && boss.active) {
+                const Vec3 toBoss = boss.position - shipPos;
+                const float along = Vec3::dot(toBoss, fwd);
+                if (along > 25.0f && along < 580.0f) {
+                    const float perpSq = std::max(0.0f, toBoss.lengthSq() - along * along);
+                    if (perpSq <= (along * 0.45f) * (along * 0.45f)) {
+                        missileTargets.push_back({MissileTargetKind::Boss, 0, boss.position});
+                    }
+                }
+            }
+
+            if (arcadeMode) {
+                struct ScoredAlien {
+                    std::size_t idx;
+                    float along;
+                };
+                std::vector<ScoredAlien> coneAliens;
+                for (std::size_t aIdx = 0; aIdx < aliens.size(); ++aIdx) {
+                    if (!aliens[aIdx].alive) {
+                        continue;
+                    }
+                    const Vec3 toA = aliens[aIdx].position - shipPos;
+                    const float along = Vec3::dot(toA, fwd);
+                    if (along < 20.0f || along > 480.0f) {
+                        continue;
+                    }
+                    const float perpSq = std::max(0.0f, toA.lengthSq() - along * along);
+                    if (perpSq <= (along * 0.42f) * (along * 0.42f)) {
+                        coneAliens.push_back({aIdx, along});
+                    }
+                }
+                std::sort(coneAliens.begin(), coneAliens.end(), [](const ScoredAlien& a, const ScoredAlien& b) {
+                    return a.along < b.along;
+                });
+                for (const ScoredAlien& sa : coneAliens) {
+                    if (missileTargets.size() >= kMaxMissileLocks) {
+                        break;
+                    }
+                    missileTargets.push_back({MissileTargetKind::Alien, sa.idx, aliens[sa.idx].position});
+                }
+            }
+
+            if (missileTargets.size() < kMaxMissileLocks) {
+                const Vec3 mCenter = shipPos + fwd * 210.0f;
+                const Vec3 mExt{170.0f, 170.0f, 170.0f};
+                queryActiveRegion(solver, {mCenter - mExt, mCenter + mExt},
+                                  octree, grid32, grid64, scene.bodies, missileCandidates);
+
+                struct ScoredRock {
+                    uint32_t idx;
+                    float score;
+                };
+                std::vector<ScoredRock> coneRocks;
+                for (uint32_t idx : missileCandidates) {
+                    const Vec3 toR = scene.bodies[idx].position - shipPos;
+                    const float along = Vec3::dot(toR, fwd);
+                    if (along < 24.0f || along > 380.0f) {
+                        continue;
+                    }
+                    const float perpSq = std::max(0.0f, toR.lengthSq() - along * along);
+                    const float maxCone = along * 0.34f;
+                    if (perpSq <= maxCone * maxCone) {
+                        coneRocks.push_back({idx, along + std::sqrt(perpSq) * 1.4f});
+                    }
+                }
+                std::sort(coneRocks.begin(), coneRocks.end(), [](const ScoredRock& a, const ScoredRock& b) {
+                    return a.score < b.score;
+                });
+                for (const ScoredRock& sr : coneRocks) {
+                    if (missileTargets.size() >= kMaxMissileLocks) {
+                        break;
+                    }
+                    missileTargets.push_back({MissileTargetKind::Asteroid, sr.idx, scene.bodies[sr.idx].position});
+                }
+            }
+
+            if ((IsKeyPressed(KEY_T) || IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE)) &&
+                ship.missileCooldown <= 0.0f && !missileTargets.empty()) {
+                ship.missileCooldown = 3.5f;
+                const Vector3 fwdRay = Vector3Normalize(ship.forward());
+                const Vector3 leftRay = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, fwdRay));
+                const Vector3 upRay = Vector3CrossProduct(fwdRay, leftRay);
+
+                const std::size_t salvoCount = (missileTargets.size() == 1 &&
+                                                missileTargets[0].kind == MissileTargetKind::Boss)
+                                                   ? 4
+                                                   : std::min<std::size_t>(kMaxMissileLocks, missileTargets.size());
+                for (std::size_t m = 0; m < salvoCount; ++m) {
+                    const MissileTarget& tgt = missileTargets[m % missileTargets.size()];
+                    const float sideSign = (m % 2 == 0) ? -1.0f : 1.0f;
+                    const float spreadLat = (1.0f + static_cast<float>(m / 2) * 0.45f) * sideSign;
+                    const Vector3 launchPos = Vector3Add(
+                        ship.position,
+                        Vector3Add(Vector3Scale(leftRay, sideSign * 6.5f), Vector3Scale(upRay, -1.5f)));
+                    const Vector3 launchDir = Vector3Normalize(
+                        Vector3Add(Vector3Scale(fwdRay, 0.85f),
+                                   Vector3Add(Vector3Scale(leftRay, spreadLat * 0.35f),
+                                              Vector3Scale(upRay, 0.22f))));
+                    const Vec3 initVel = toVec3(Vector3Add(Vector3Scale(launchDir, 330.0f),
+                                                           Vector3Scale(ship.velocity, 0.5f)));
+                    HomingMissile hm;
+                    hm.prevPos = toVec3(launchPos);
+                    hm.pos = hm.prevPos;
+                    hm.vel = initVel;
+                    hm.targetKind = tgt.kind;
+                    hm.targetIdx = tgt.index;
+                    missiles.push_back(hm);
+                }
+                cameraShake = std::max(cameraShake, 0.22f);
+                sfx.playMissileLaunch();
+            }
+        }
+
+        // Advance & home active micro-missiles
+        for (std::size_t i = 0; i < missiles.size();) {
+            HomingMissile& hm = missiles[i];
+            hm.prevPos = hm.pos;
+            hm.life -= dt;
+            hm.launchCoast = std::max(0.0f, hm.launchCoast - dt);
+            if (hm.life <= 0.0f || !simCfg.worldBounds.containsPoint(hm.pos)) {
+                missiles[i] = missiles.back();
+                missiles.pop_back();
+                continue;
+            }
+
+            Vec3 desiredPos = hm.pos + hm.vel;
+            float hitTargetRadius = 4.0f;
+            bool targetValid = false;
+            if (hm.targetKind == MissileTargetKind::Boss && arcadeMode && boss.active) {
+                desiredPos = boss.position;
+                hitTargetRadius = boss.radius + 3.0f;
+                targetValid = true;
+            } else if (hm.targetKind == MissileTargetKind::Alien && arcadeMode &&
+                       hm.targetIdx < aliens.size() && aliens[hm.targetIdx].alive) {
+                desiredPos = aliens[hm.targetIdx].position;
+                hitTargetRadius = aliens[hm.targetIdx].radius + 3.5f;
+                targetValid = true;
+            } else if (hm.targetKind == MissileTargetKind::Asteroid &&
+                       hm.targetIdx < scene.bodies.size()) {
+                desiredPos = scene.bodies[hm.targetIdx].position;
+                hitTargetRadius = scene.bodies[hm.targetIdx].radius + 3.5f;
+                targetValid = true;
+            }
+
+            if (targetValid && hm.launchCoast <= 0.0f) {
+                const Vec3 toTgt = desiredPos - hm.pos;
+                const float d = std::sqrt(std::max(toTgt.lengthSq(), 1e-4f));
+                const Vec3 desiredVel = (toTgt / d) * 440.0f;
+                hm.vel += (desiredVel - hm.vel) * std::min(1.0f, 7.5f * dt);
+                const float vLen = std::sqrt(std::max(hm.vel.lengthSq(), 1e-4f));
+                hm.vel = (hm.vel / vLen) * 440.0f;
+            }
+            hm.pos += hm.vel * dt;
+
+            hm.trailTimer -= dt;
+            if (hm.trailTimer <= 0.0f) {
+                hm.trailTimer = 0.025f;
+                if (hm.trailCount < static_cast<int>(hm.trail.size())) {
+                    hm.trail[static_cast<std::size_t>(hm.trailCount++)] = toRayVec(hm.pos);
+                } else {
+                    for (std::size_t t = 1; t < hm.trail.size(); ++t) {
+                        hm.trail[t - 1] = hm.trail[t];
+                    }
+                    hm.trail.back() = toRayVec(hm.pos);
+                }
+            }
+
+            bool detonated = false;
+            if (targetValid && segmentHitsSphere(hm.prevPos, hm.pos, desiredPos, hitTargetRadius)) {
+                detonated = true;
+                if (hm.targetKind == MissileTargetKind::Boss) {
+                    boss.hp -= 3;
+                    boss.hitFlash = 0.22f;
+                    hitMarkerTimer = 0.18f;
+                    score += 75 * combo * scoreMult;
+                    spawnExplosionSparks(sparks, hm.pos, fxRng, (boss.hp <= 0) ? 55 : 18);
+                    if (boss.hp <= 0) {
+                        boss.active = false;
+                        ++bossesDestroyed;
+                        const int bossBonus = 2500 * wave * scoreMult;
+                        score += bossBonus;
+                        ship.shield = std::min(100.0f, ship.shield + 45.0f);
+                        cameraShake = std::max(cameraShake, 1.0f);
+                        shockRings.push_back({toRayVec(boss.position), {0.2f, 1.0f, 0.2f}, 20.0f, 10.0f, 110.0f, 0.65f, 0.65f, GOLD});
+                        bannerText = TextFormat("MOTHERSHIP DESTROYED! +%d  (+45%% SHIELD)", bossBonus);
+                        bannerColor = GOLD;
+                        bannerTimer = 2.6f;
+                        sfx.playBossDestroy();
+                    } else {
+                        shockRings.push_back({toRayVec(hm.pos), {0.0f, 1.0f, 0.2f}, 30.0f, 4.0f, 26.0f, 0.26f, 0.26f, {255, 165, 65, 235}});
+                        sfx.playHitTick(fxRng);
+                        if (!boss.phaseTwoAlerted && boss.hp * 100 <= boss.maxHp * 65) {
+                            boss.phaseTwoAlerted = true;
+                            sfx.playBossAlert();
+                        }
+                    }
+                } else if (hm.targetKind == MissileTargetKind::Alien) {
+                    AlienShip& alien = aliens[hm.targetIdx];
+                    alien.hp -= 2;
+                    alien.hitFlash = 0.24f;
+                    hitMarkerTimer = 0.18f;
+                    spawnExplosionSparks(sparks, alien.position, fxRng, alien.hp <= 0 ? 28 : 16);
+                    if (alien.hp <= 0) {
+                        alien.alive = false;
+                        score += 350 * combo * scoreMult;
+                        combo = std::min(16, combo + 1);
+                        comboTimer = 2.8f;
+                        ++aliensDestroyed;
+                        cameraShake = std::max(cameraShake, 0.45f);
+                        shockRings.push_back({toRayVec(alien.position), {0.3f, 1.0f, 0.2f}, 25.0f, 4.0f, 38.0f, 0.42f, 0.42f, {255, 80, 170, 255}});
+                        spawnPowerUp(powerUps, alien.position, fxRng, true);
+                        sfx.playAlienDestroy(fxRng);
+                    } else {
+                        shockRings.push_back({toRayVec(alien.position), {0.0f, 1.0f, 0.0f}, 0.0f, 3.0f, 20.0f, 0.24f, 0.24f, {255, 195, 70, 235}});
+                        sfx.playHitTick(fxRng);
+                    }
+                } else {
+                    Body& hitBody = scene.bodies[hm.targetIdx];
+                    spawnExplosionSparks(sparks, hitBody.position, fxRng, 18);
+                    shockRings.push_back({toRayVec(hitBody.position), {0.2f, 0.9f, 0.4f}, 45.0f, 3.0f, hitBody.radius * 5.0f + 14.0f, 0.34f, 0.34f, {255, 190, 70, 240}});
+                    spawnPowerUp(powerUps, hitBody.position, fxRng, false);
+                    sfx.playAsteroidPop(fxRng);
+                    respawnAsteroid(hitBody, hm.targetIdx, scene, simCfg, distMode, fxRng);
+                    score += 150 * combo * scoreMult;
+                    combo = std::min(16, combo + 1);
+                    comboTimer = 2.5f;
+                    hitMarkerTimer = 0.16f;
+                    ++destroyedCount;
+                }
+            }
+
+            if (detonated) {
+                missiles[i] = missiles.back();
+                missiles.pop_back();
+                continue;
+            }
+            ++i;
+        }
+
         highScore = std::max(highScore, score);
 
         // Forward target lock query (180 units ahead of ship)
@@ -4208,8 +4771,8 @@ int main() {
             }
         }
 
-        // Draw additive-glowing plasma bolts, ship trails, sparks & shockwave rings
-        if (!bolts.empty() || !sparks.empty() || !shockRings.empty() || shipTrail.size() > 1) {
+        // Draw additive-glowing plasma bolts, missiles, power-ups, ship trails, sparks & shockwave rings
+        if (!bolts.empty() || !missiles.empty() || !powerUps.empty() || !sparks.empty() || !shockRings.empty() || shipTrail.size() > 1) {
             BeginBlendMode(BLEND_ADDITIVE);
             for (std::size_t t = 1; t < shipTrail.size(); ++t) {
                 const float frac = static_cast<float>(t) / static_cast<float>(shipTrail.size() - 1);
@@ -4241,7 +4804,32 @@ int main() {
                 DrawBillboard(camera, glowTex, sr.pos, sr.radius * 0.85f,
                               {c.r, c.g, c.b, static_cast<unsigned char>(alpha * 110.0f)});
             }
+            for (const HomingMissile& hm : missiles) {
+                for (int t = 1; t < hm.trailCount; ++t) {
+                    const float frac = static_cast<float>(t) / static_cast<float>(hm.trailCount);
+                    const unsigned char ta = static_cast<unsigned char>(190.0f * frac);
+                    DrawLine3D(hm.trail[static_cast<std::size_t>(t - 1)],
+                               hm.trail[static_cast<std::size_t>(t)], {255, 165, 65, ta});
+                }
+                const Vector3 tail = toRayVec(hm.prevPos);
+                const Vector3 head = toRayVec(hm.pos);
+                DrawCylinderEx(tail, head, 1.35f, 0.45f, 6, {255, 185, 65, 240});
+                DrawBillboard(camera, glowTex, head, 11.5f, {255, 200, 90, 235});
+            }
+            for (const PowerUp& pu : powerUps) {
+                const Vector3 pPos = toRayVec(pu.position);
+                const Color pCol = powerUpColor(pu.kind);
+                const float pulse = 0.85f + 0.15f * std::sin(animTime * 7.0f + pu.spin);
+                DrawBillboard(camera, glowTex, pPos, 22.0f * pulse, {pCol.r, pCol.g, pCol.b, 155});
+                DrawCircle3D(pPos, pu.radius * 1.35f, {0.4f, 1.0f, 0.2f}, pu.spin * RAD2DEG, pCol);
+            }
             EndBlendMode();
+        }
+        for (const PowerUp& pu : powerUps) {
+            const Vector3 pPos = toRayVec(pu.position);
+            const Color pCol = powerUpColor(pu.kind);
+            DrawSphereWires(pPos, pu.radius * 0.72f, 4, 4, pCol);
+            DrawSphere(pPos, pu.radius * 0.42f, WHITE);
         }
 
         drawShipModel(ship, &omenModel, hasOmenModel, camera, glowTex, animTime);
@@ -4360,6 +4948,9 @@ int main() {
         // Tactical 2D Cockpit HUD
         if (chaseCamera) {
             drawAttitudeAndReticle(ship, camera, scene.bodies, collidingFlags, lockedIdx, hitMarkerTimer);
+            if (!gameOver) {
+                drawMultiLockDiamonds(missileTargets, powerUps, ship, camera, ship.missileCooldown <= 0.01f, w, h);
+            }
         }
         if (arcadeMode) {
             drawCoreWaypoints(ship, camera, dataCores, aliens, boss, w, h);
@@ -4377,8 +4968,9 @@ int main() {
             drawBossHealthBar(boss, w, chaseCamera);
         }
         drawCombatPanel(w, score, highScore, destroyedCount, activeAliens, combo, comboTimer,
-                        ship.fireCooldown, ship.empCooldown, bolts.size());
-        drawProximityRadar(ship, scene, dataCores, aliens, boss, arcadeMode, distMode,
+                        ship.fireCooldown, ship.empCooldown, ship.missileCooldown,
+                        missileTargets.size(), overdriveTimer, scoreSurgeTimer, bolts.size());
+        drawProximityRadar(ship, scene, dataCores, aliens, boss, powerUps, arcadeMode, distMode,
                            shipNearby, collidingFlags, lockedIdx, w, h);
 
         if (!compactHud) {
