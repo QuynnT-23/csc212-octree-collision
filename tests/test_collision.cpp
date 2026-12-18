@@ -1,6 +1,7 @@
 #include "brute_force.hpp"
 #include "math3d.hpp"
 #include "octree.hpp"
+#include "simulation.hpp"
 #include "uniform_grid.hpp"
 
 #include <algorithm>
@@ -150,6 +151,24 @@ void testOctreeQueryAABB() {
     assert(gotGrid == expected);
 }
 
+void testMixedSimulationParity() {
+    SimulationConfig cfg;
+    cfg.worldBounds = {{-250.0f, -250.0f, -250.0f}, {250.0f, 250.0f, 250.0f}};
+    cfg.bodyCount = 600;
+    cfg.clusterStdDev = 14.0f;
+    cfg.mixedClusterFraction = 0.65f;
+
+    SimulationScene scene = generateScene(cfg, DistributionMode::Mixed);
+    assert(scene.bodies.size() == 600);
+    assert(scene.clusterHubs.size() == cfg.clusterCount);
+    assert(scene.clusteredBodyCount == 390);
+
+    for (int f = 0; f < 30; ++f) {
+        stepSimulation(scene, cfg, 1.0f / 60.0f);
+    }
+    assertParity(cfg.worldBounds, scene.bodies, {16, 7}, {32});
+}
+
 }  // namespace
 
 int main() {
@@ -158,6 +177,7 @@ int main() {
     testMaxDepthCoincidentCluster();
     testRandomizedUniformAndClustered();
     testOctreeQueryAABB();
+    testMixedSimulationParity();
 
     std::cout << "All collision parity and spatial query tests passed!\n";
     return 0;

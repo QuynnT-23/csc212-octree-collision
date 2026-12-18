@@ -23,6 +23,8 @@ int main(int argc, char** argv) {
             mode = DistributionMode::Uniform;
         } else if (arg == "--clustered") {
             mode = DistributionMode::Clustered;
+        } else if (arg == "--mixed") {
+            mode = DistributionMode::Mixed;
         } else if (arg == "--count" && i + 1 < argc) {
             bodyCount = static_cast<std::size_t>(std::stoul(argv[++i]));
         } else if (arg == "--frames" && i + 1 < argc) {
@@ -73,9 +75,13 @@ int main(int argc, char** argv) {
         grid64Ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
     }
 
+    const char* scenarioName = (mode == DistributionMode::Uniform)
+                                   ? "Uniform"
+                                   : ((mode == DistributionMode::Mixed) ? "Mixed (Clustered + Uniform)"
+                                                                        : "Clustered (Orbiting)");
     std::cout << std::fixed << std::setprecision(3);
     std::cout << "CSC 212 Octree Collision Simulation (CLI preview)\n"
-              << "  Scenario : " << (mode == DistributionMode::Uniform ? "Uniform" : "Clustered (Orbiting)") << "\n"
+              << "  Scenario : " << scenarioName << "\n"
               << "  Bodies   : " << bodyCount << " (" << frames << " frames)\n"
               << "  Octree   : " << (octMs / frames) << " ms/frame, "
               << (static_cast<double>(octStats.memoryBytes) / 1024.0) << " KB, "

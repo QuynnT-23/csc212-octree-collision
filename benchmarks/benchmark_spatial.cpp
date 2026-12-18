@@ -183,7 +183,7 @@ void writeCsv(const std::string& path, const std::vector<BenchRow>& rows) {
     for (const auto& r : rows) {
         out << r.scenario << ","
             << r.n << ","
-            << r.method << ","
+            << "\"" << r.method << "\","
             << r.rebuildMs << ","
             << r.queryMs << ","
             << r.totalMs << ","

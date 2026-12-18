@@ -59,6 +59,139 @@ Color solverColor(SolverKind kind) {
     return WHITE;
 }
 
+const char* distModeName(DistributionMode mode) {
+    switch (mode) {
+        case DistributionMode::Uniform:
+            return "Uniform Scatter";
+        case DistributionMode::Clustered:
+            return "Clustered Orbit";
+        case DistributionMode::Mixed:
+            return "Deep Space (Mixed)";
+    }
+    return "";
+}
+
+DistributionMode nextDistMode(DistributionMode mode) {
+    switch (mode) {
+        case DistributionMode::Mixed:
+            return DistributionMode::Uniform;
+        case DistributionMode::Uniform:
+            return DistributionMode::Clustered;
+        case DistributionMode::Clustered:
+            return DistributionMode::Mixed;
+    }
+    return DistributionMode::Mixed;
+}
+
+float clusterHazardRadius(const SimulationConfig& cfg) {
+    return std::max(105.0f, cfg.clusterStdDev * 4.0f);
+}
+
+bool outsideAllClusters(const Vec3& pos, const SimulationScene& scene, float minClearance) {
+    const float rSq = minClearance * minClearance;
+    for (const Vec3& hub : scene.clusterHubs) {
+        if ((pos - hub).lengthSq() < rSq) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Vec3 pushOutOfClusters(const Vec3& pos,
+                       const Vec3& fallbackDir,
+                       const SimulationScene& scene,
+                       const AABB& worldBounds,
+                       float minClearance) {
+    Vec3 out = pos;
+    const Vec3 minB = worldBounds.min;
+    const Vec3 maxB = worldBounds.max;
+    for (int pass = 0; pass < 2; ++pass) {
+        bool adjusted = false;
+        for (const Vec3& hub : scene.clusterHubs) {
+            const Vec3 diff = out - hub;
+            const float dSq = diff.lengthSq();
+            if (dSq < minClearance * minClearance) {
+                Vec3 dir = fallbackDir;
+                if (dSq > 1e-4f) {
+                    dir = diff / std::sqrt(dSq);
+                } else {
+                    const float fLen = dir.length();
+                    dir = (fLen > 1e-4f) ? (dir / fLen) : Vec3{1.0f, 0.25f, 0.0f};
+                }
+                out = hub + dir * (minClearance + 8.0f);
+                out.x = std::clamp(out.x, minB.x + 60.0f, maxB.x - 60.0f);
+                out.y = std::clamp(out.y, minB.y + 60.0f, maxB.y - 60.0f);
+                out.z = std::clamp(out.z, minB.z + 60.0f, maxB.z - 60.0f);
+                adjusted = true;
+            }
+        }
+        if (!adjusted) {
+            break;
+        }
+    }
+    return out;
+}
+
+Vec3 computeClusterAvoidance(const Vec3& pos,
+                             const Vec3& goalPos,
+                             float strafeSign,
+                             const SimulationScene& scene,
+                             float hazardRadius) {
+    if (scene.clusterHubs.empty()) {
+        return {0.0f, 0.0f, 0.0f};
+    }
+
+    Vec3 steer{0.0f, 0.0f, 0.0f};
+    const Vec3 toGoal = goalPos - pos;
+    const float goalDistSq = toGoal.lengthSq();
+    const float goalDist = std::sqrt(std::max(goalDistSq, 1e-4f));
+    const Vec3 goalDir = (goalDist > 1e-3f) ? (toGoal / goalDist) : Vec3{0.0f, 0.0f, 1.0f};
+
+    const float outerR = hazardRadius + 46.0f;
+    const float outerRSq = outerR * outerR;
+    const float lookR = hazardRadius + 24.0f;
+
+    for (const Vec3& hub : scene.clusterHubs) {
+        const Vec3 diff = pos - hub;
+        const float dSq = diff.lengthSq();
+        if (dSq < outerRSq) {
+            const float dist = std::sqrt(std::max(dSq, 1e-4f));
+            const Vec3 radial = (dist > 1e-3f)
+                                    ? (diff / dist)
+                                    : Vec3{strafeSign, 0.25f, -strafeSign};
+            const float span = std::max(1.0f, outerR - hazardRadius * 0.4f);
+            const float urgency = std::clamp((outerR - dist) / span, 0.0f, 2.2f);
+            Vec3 tangent{-radial.z * strafeSign, 0.15f * radial.y, radial.x * strafeSign};
+            const float tanLen = tangent.length();
+            if (tanLen > 1e-4f) {
+                tangent = tangent / tanLen;
+            } else {
+                tangent = {0.0f, 0.0f, 1.0f};
+            }
+            steer += radial * (1.25f + 2.8f * urgency) + tangent * (1.45f * std::min(urgency, 1.1f));
+        }
+
+        // Proactive detour if the direct path to goalPos cuts across a cluster core.
+        if (goalDist > 20.0f) {
+            const Vec3 toHub = hub - pos;
+            const float proj = Vec3::dot(toHub, goalDir);
+            if (proj > 0.0f && proj < goalDist) {
+                const Vec3 closest = pos + goalDir * proj;
+                const Vec3 perp = closest - hub;
+                const float perpSq = perp.lengthSq();
+                if (perpSq < lookR * lookR) {
+                    const float perpD = std::sqrt(std::max(perpSq, 1e-4f));
+                    Vec3 side = (perpD > 1e-3f) ? (perp / perpD)
+                                                : Vec3{-goalDir.z * strafeSign, 0.2f, goalDir.x * strafeSign};
+                    const float weight = (lookR - perpD) / lookR;
+                    steer += side * (2.2f * weight);
+                }
+            }
+        }
+    }
+    return steer;
+}
+
 // Anti-aliased HUD text: one TTF atlas rasterised at high resolution and sampled
 // with bilinear filtering, so labels stay crisp on Retina screens instead of using
 // raylib's tiny built-in pixel font.
@@ -1242,7 +1375,7 @@ void respawnAsteroid(Body& b,
     const Vec3 minB = cfg.worldBounds.min;
     const Vec3 maxB = cfg.worldBounds.max;
 
-    if (mode == DistributionMode::Uniform || scene.clusterHubs.empty()) {
+    if (mode == DistributionMode::Uniform || scene.clusterHubs.empty() || idx >= scene.clusteredBodyCount) {
         std::uniform_real_distribution<float> dx(minB.x + b.radius, maxB.x - b.radius);
         std::uniform_real_distribution<float> dy(minB.y + b.radius, maxB.y - b.radius);
         std::uniform_real_distribution<float> dz(minB.z + b.radius, maxB.z - b.radius);
@@ -1279,34 +1412,84 @@ void respawnAsteroid(Body& b,
 }
 
 void spawnDataCores(std::vector<DataCore>& cores,
-                    const SimulationScene& scene,
+                    SimulationScene& scene,
                     const SimulationConfig& cfg,
                     DistributionMode mode,
                     int count,
                     std::mt19937& rng) {
+    (void)mode;
     cores.clear();
     const Vec3 minB = cfg.worldBounds.min;
     const Vec3 maxB = cfg.worldBounds.max;
+    std::uniform_real_distribution<float> dx(minB.x + 120.0f, maxB.x - 120.0f);
+    std::uniform_real_distribution<float> dy(minB.y + 120.0f, maxB.y - 120.0f);
+    std::uniform_real_distribution<float> dz(minB.z + 120.0f, maxB.z - 120.0f);
+    std::uniform_real_distribution<float> angleDist(0.0f, 6.283185f);
+    std::uniform_real_distribution<float> elevDist(-0.55f, 0.55f);
 
     for (int i = 0; i < count; ++i) {
-        Vec3 pos;
-        if (mode == DistributionMode::Clustered && !scene.clusterHubs.empty()) {
-            const Vec3& hub = scene.clusterHubs[static_cast<std::size_t>(i) % scene.clusterHubs.size()];
-            std::normal_distribution<float> off(0.0f, cfg.clusterStdDev * 0.9f);
-            pos = {
-                std::clamp(hub.x + off(rng), minB.x + 60.0f, maxB.x - 60.0f),
-                std::clamp(hub.y + off(rng), minB.y + 60.0f, maxB.y - 60.0f),
-                std::clamp(hub.z + off(rng), minB.z + 60.0f, maxB.z - 60.0f),
-            };
-        } else {
-            std::uniform_real_distribution<float> dx(minB.x + 120.0f, maxB.x - 120.0f);
-            std::uniform_real_distribution<float> dy(minB.y + 120.0f, maxB.y - 120.0f);
-            std::uniform_real_distribution<float> dz(minB.z + 120.0f, maxB.z - 120.0f);
-            pos = {dx(rng), dy(rng), dz(rng)};
-        }
         const int pType = i % 3;
         const bool ringed = (pType == 1 || (pType == 2 && (i % 2 == 1)));
         const float pRadius = (pType == 1) ? 13.5f : 11.5f;
+        const float minHubDist = clusterHazardRadius(cfg) + pRadius + 42.0f;
+        constexpr float kMinPlanetSpacing = 120.0f;
+        std::uniform_real_distribution<float> hubOrbitDist(minHubDist + 24.0f, minHubDist + 220.0f);
+
+        Vec3 pos{0.0f, 0.0f, 0.0f};
+        bool placed = false;
+        for (int attempt = 0; attempt < 80; ++attempt) {
+            Vec3 cand;
+            if (!scene.clusterHubs.empty() && (i % 2 == 0) && attempt < 40) {
+                // Place half the planets in scenic perimeter orbits outside dense asteroid clusters.
+                const Vec3& hub = scene.clusterHubs[static_cast<std::size_t>(i) % scene.clusterHubs.size()];
+                const float theta = angleDist(rng);
+                const float elev = elevDist(rng);
+                const float r = hubOrbitDist(rng);
+                const float cosE = std::cos(elev);
+                cand = {
+                    std::clamp(hub.x + std::cos(theta) * cosE * r, minB.x + 110.0f, maxB.x - 110.0f),
+                    std::clamp(hub.y + std::sin(elev) * r, minB.y + 110.0f, maxB.y - 110.0f),
+                    std::clamp(hub.z + std::sin(theta) * cosE * r, minB.z + 110.0f, maxB.z - 110.0f),
+                };
+            } else {
+                cand = {dx(rng), dy(rng), dz(rng)};
+            }
+
+            if (!outsideAllClusters(cand, scene, minHubDist)) {
+                continue;
+            }
+            bool nearPlanet = false;
+            for (const DataCore& existing : cores) {
+                if ((cand - existing.position).lengthSq() < kMinPlanetSpacing * kMinPlanetSpacing) {
+                    nearPlanet = true;
+                    break;
+                }
+            }
+            if (!nearPlanet) {
+                pos = cand;
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            pos = pushOutOfClusters({dx(rng), dy(rng), dz(rng)},
+                                    {1.0f, 0.35f, -0.7f},
+                                    scene,
+                                    cfg.worldBounds,
+                                    minHubDist + 10.0f);
+        }
+
+        // Clear any stray scattered asteroids that spawned overlapping this planet surface.
+        for (Body& b : scene.bodies) {
+            const Vec3 diff = b.position - pos;
+            const float clearR = pRadius + b.radius + 16.0f;
+            const float dSq = diff.lengthSq();
+            if (dSq < clearR * clearR) {
+                const Vec3 outDir = (dSq > 1e-4f) ? (diff / std::sqrt(dSq)) : Vec3{0.0f, 1.0f, 0.0f};
+                b.position = pos + outDir * (clearR + 8.0f);
+            }
+        }
+
         cores.push_back({pos, pRadius, static_cast<float>(i) * 0.9f, pType, ringed, false});
     }
 }
@@ -1342,11 +1525,17 @@ void spawnAlienSquadron(std::vector<AlienShip>& aliens,
         if (!scene.clusterHubs.empty() && (i % 3 == 0)) {
             center = scene.clusterHubs[static_cast<std::size_t>(i) % scene.clusterHubs.size()];
         }
-        const Vec3 pos{
+        const Vec3 rawPos{
             std::clamp(center.x + std::cos(sectorAngle) * spawnR, minB.x + 70.0f, maxB.x - 70.0f),
             std::clamp(center.y + yOff(rng), minB.y + 70.0f, maxB.y - 70.0f),
             std::clamp(center.z + std::sin(sectorAngle) * spawnR, minB.z + 70.0f, maxB.z - 70.0f),
         };
+        const Vec3 pos = pushOutOfClusters(
+            rawPos,
+            {std::cos(sectorAngle), 0.25f, std::sin(sectorAngle)},
+            scene,
+            cfg.worldBounds,
+            clusterHazardRadius(cfg) + 28.0f);
         const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
         AlienShip alien;
         alien.position = pos;
@@ -1476,6 +1665,7 @@ void drawAlienShipModel(const AlienShip& alien,
 }
 
 void spawnAlienBoss(AlienBoss& boss,
+                    const SimulationScene& scene,
                     const SimulationConfig& cfg,
                     int wave,
                     const PlayerShip& ship,
@@ -1493,11 +1683,17 @@ void spawnAlienBoss(AlienBoss& boss,
     const float angle = angleDist(rng);
     const float spawnDist = 420.0f;
     const float pad = boss.radius + 45.0f;
-    boss.position = {
+    const Vec3 rawPos{
         std::clamp(ship.position.x + std::cos(angle) * spawnDist, minB.x + pad, maxB.x - pad),
         std::clamp(ship.position.y + yDist(rng), minB.y + pad, maxB.y - pad),
         std::clamp(ship.position.z + std::sin(angle) * spawnDist, minB.z + pad, maxB.z - pad),
     };
+    boss.position = pushOutOfClusters(
+        rawPos,
+        {std::cos(angle), 0.2f, std::sin(angle)},
+        scene,
+        cfg.worldBounds,
+        clusterHazardRadius(cfg) + boss.radius + 35.0f);
     boss.velocity = {0.0f, 0.0f, 0.0f};
     boss.yaw = std::atan2(ship.position.x - boss.position.x, ship.position.z - boss.position.z);
     boss.pitch = 0.0f;
@@ -1660,6 +1856,7 @@ float jumpStreak(float t, float arriveAt) {
 void startFleetCutscene(FleetCutscene& cs,
                         std::size_t phase,
                         const PlayerShip& ship,
+                        const SimulationScene& scene,
                         const SimulationConfig& cfg,
                         const std::vector<AlienShip>& aliens,
                         const AlienBoss& boss) {
@@ -1683,6 +1880,12 @@ void startFleetCutscene(FleetCutscene& cs,
         std::clamp(ship.position.y + 20.0f, cfg.worldBounds.min.y + kPad, cfg.worldBounds.max.y - kPad),
         std::clamp(ship.position.z + dir.z * span, cfg.worldBounds.min.z + kPad, cfg.worldBounds.max.z - kPad),
     };
+    cs.anchor = toRayVec(pushOutOfClusters(
+        toVec3(cs.anchor),
+        toVec3(dir),
+        scene,
+        cfg.worldBounds,
+        clusterHazardRadius(cfg) + (cs.hasBoss ? 75.0f : 45.0f)));
     cs.fwd = Vector3Normalize({ship.position.x - cs.anchor.x, 0.0f, ship.position.z - cs.anchor.z});
     cs.left = Vector3Normalize(Vector3CrossProduct({0.0f, 1.0f, 0.0f}, cs.fwd));
 
@@ -1932,7 +2135,11 @@ void drawCutsceneOverlay(const FleetCutscene& cs, int w, int h) {
 void resetShip(PlayerShip& ship, const SimulationScene& scene) {
     if (!scene.clusterHubs.empty()) {
         const Vec3& h = scene.clusterHubs[0];
-        ship.position = {h.x, h.y + 25.0f, h.z - 165.0f};
+        ship.position = {
+            std::clamp(h.x, -860.0f, 860.0f),
+            std::clamp(h.y + 25.0f, -860.0f, 860.0f),
+            std::clamp(h.z - 165.0f, -860.0f, 860.0f),
+        };
     } else {
         ship.position = {0.0f, 20.0f, -260.0f};
     }
@@ -2299,7 +2506,7 @@ void drawSolverPanel(SolverKind solver,
     drawProgressBar(x + 235, y + 45, w - 249, 10, static_cast<float>(fps) / 120.0f, fpsCol, {20, 30, 48, 220});
 
     // Mode & body count
-    hudText(TextFormat("Mode [M]: %s", (distMode == DistributionMode::Clustered ? "Clustered Orbit" : "Uniform Scatter")),
+    hudText(TextFormat("Mode [M]: %s", distModeName(distMode)),
              x + 12, y + 70, 15, RAYWHITE);
     hudText(TextFormat("Bodies [+/-]: %zu", bodyCount), x + 292, y + 70, 15, Color{150, 220, 255, 255});
 
@@ -2496,7 +2703,7 @@ void drawCompassTape(const PlayerShip& ship,
     }
 
     // Cluster hub markers along the compass tape
-    if (distMode == DistributionMode::Clustered) {
+    if (distMode != DistributionMode::Uniform && !scene.clusterHubs.empty()) {
         for (const Vec3& hub : scene.clusterHubs) {
             const float dx = hub.x - ship.position.x;
             const float dz = hub.z - ship.position.z;
@@ -3097,7 +3304,7 @@ void drawProximityRadar(const PlayerShip& ship,
     const float rightZ = sy;
 
     // Plot cluster hub bearings on radar rim
-    if (distMode == DistributionMode::Clustered) {
+    if (distMode != DistributionMode::Uniform && !scene.clusterHubs.empty()) {
         for (const Vec3& hub : scene.clusterHubs) {
             const float dx = hub.x - ship.position.x;
             const float dz = hub.z - ship.position.z;
@@ -3320,7 +3527,7 @@ int main() {
     simCfg.clusterCount = 4;
     simCfg.clusterStdDev = 26.0f;
 
-    DistributionMode distMode = DistributionMode::Uniform;
+    DistributionMode distMode = DistributionMode::Mixed;
     SolverKind solver = SolverKind::OctreeMode;
 
     SimulationScene scene = generateScene(simCfg, distMode);
@@ -3383,7 +3590,7 @@ int main() {
     float comboTimer = 0.0f;
     float hitMarkerTimer = 0.0f;
     float bannerTimer = 2.6f;
-    std::string bannerText = "WAVE 1: SALVAGE ALL PLANETS IN THE SECTOR";
+    std::string bannerText = "DEEP SPACE SECTOR — SALVAGE PLANETS OUTSIDE CLUSTERS";
     Color bannerColor = GOLD;
 
     spawnDataCores(dataCores, scene, simCfg, distMode, 5, fxRng);
@@ -3731,8 +3938,7 @@ int main() {
             solver = static_cast<SolverKind>((static_cast<int>(solver) + 1) % 4);
         }
         if (IsKeyPressed(KEY_M) && !cutscene.active) {
-            distMode = (distMode == DistributionMode::Clustered) ? DistributionMode::Uniform
-                                                                 : DistributionMode::Clustered;
+            distMode = nextDistMode(distMode);
             scene = generateScene(simCfg, distMode);
             bolts.clear();
             missiles.clear();
@@ -3751,10 +3957,13 @@ int main() {
                 spawnAlienSquadron(aliens, scene, simCfg, wave, score, fxRng);
             }
             if (arcadeMode && wave >= 5) {
-                spawnAlienBoss(boss, simCfg, wave, ship, fxRng);
+                spawnAlienBoss(boss, scene, simCfg, wave, ship, fxRng);
             } else {
                 boss.active = false;
             }
+            bannerText = TextFormat("SECTOR MODE [M]: %s", distModeName(distMode));
+            bannerColor = Color{110, 235, 255, 255};
+            bannerTimer = 2.0f;
         }
         if (IsKeyPressed(KEY_V)) {
             showWireframes = !showWireframes;
@@ -4345,6 +4554,7 @@ int main() {
         int activeAliens = 0;
         if (arcadeMode && !paused && !gameOver && !cutscene.active) {
             const float alienMaxSpeed = std::min(155.0f, 92.0f + static_cast<float>(wave) * 6.0f);
+            const float kClusterAvoidR = clusterHazardRadius(simCfg);
             std::uniform_real_distribution<float> alienFireDelay(1.5f, 2.2f);
             for (std::size_t aIdx = 0; aIdx < aliens.size(); ++aIdx) {
                 AlienShip& alien = aliens[aIdx];
@@ -4361,17 +4571,24 @@ int main() {
                 const float dist = std::sqrt(std::max(distSq, 1e-4f));
                 const Vec3 dirToPlayer = toPlayer / dist;
 
-                // Each interceptor targets its own 3D flanking arc around the player
+                // Each interceptor targets its own 3D flanking arc around the player, keeping
+                // firing perimeters outside dense asteroid cluster cores.
                 const Vec3 flankOffset{
                     std::cos(alien.orbitPhase) * alien.preferredDist,
                     std::sin(alien.orbitPhase * 1.6f) * (alien.preferredDist * 0.42f),
                     std::sin(alien.orbitPhase) * alien.preferredDist,
                 };
-                const Vec3 flankTarget{
+                const Vec3 rawFlankTarget{
                     std::clamp(shipPos.x + flankOffset.x, simCfg.worldBounds.min.x + 40.0f, simCfg.worldBounds.max.x - 40.0f),
                     std::clamp(shipPos.y + flankOffset.y, simCfg.worldBounds.min.y + 40.0f, simCfg.worldBounds.max.y - 40.0f),
                     std::clamp(shipPos.z + flankOffset.z, simCfg.worldBounds.min.z + 40.0f, simCfg.worldBounds.max.z - 40.0f),
                 };
+                const Vec3 flankTarget = pushOutOfClusters(
+                    rawFlankTarget,
+                    {flankOffset.x, flankOffset.y, flankOffset.z},
+                    scene,
+                    simCfg.worldBounds,
+                    kClusterAvoidR + 20.0f);
                 Vec3 toFlank = flankTarget - alien.position;
                 const float flankDist = std::sqrt(toFlank.lengthSq());
                 const float tangentScale = (flankDist < 65.0f) ? 0.65f : 0.25f;
@@ -4382,6 +4599,10 @@ int main() {
                 };
                 Vec3 desiredDir = ((flankDist > 1e-4f) ? (toFlank / flankDist) : Vec3{0.0f, 0.0f, 0.0f}) +
                                   tangentDir * tangentScale;
+
+                // Cluster-field avoidance: skirt around dense asteroid hubs instead of diving inside
+                desiredDir += computeClusterAvoidance(
+                    alien.position, flankTarget, alien.strafeSign, scene, kClusterAvoidR);
 
                 // Boids-style alien-vs-alien separation so squadmates never stack or fly in lockstep
                 constexpr float kAlienSepRadius = 85.0f;
@@ -4402,17 +4623,22 @@ int main() {
                     }
                 }
 
-                // Query nearby asteroids via active CSC 212 spatial index for obstacle avoidance
-                const Vec3 avoidExt{28.0f, 28.0f, 28.0f};
-                queryActiveRegion(solver, {alien.position - avoidExt, alien.position + avoidExt},
+                // Query ahead via active CSC 212 spatial index for early asteroid avoidance
+                const float velLen = alien.velocity.length();
+                const Vec3 velDir = (velLen > 1.0f) ? (alien.velocity / velLen) : dirToPlayer;
+                const Vec3 queryCenter = alien.position + velDir * 22.0f;
+                const Vec3 avoidExt{42.0f, 42.0f, 42.0f};
+                queryActiveRegion(solver, {queryCenter - avoidExt, queryCenter + avoidExt},
                                   octree, grid32, grid64, scene.bodies, alienAvoidCandidates);
                 for (uint32_t idx : alienAvoidCandidates) {
                     const Body& b = scene.bodies[idx];
                     const Vec3 away = alien.position - b.position;
-                    const float safeR = alien.radius + b.radius + 14.0f;
+                    const float safeR = alien.radius + b.radius + 20.0f;
                     const float bDistSq = away.lengthSq();
                     if (bDistSq < safeR * safeR && bDistSq > 1e-4f) {
-                        desiredDir += (away / std::sqrt(bDistSq)) * 1.8f;
+                        const float bDist = std::sqrt(bDistSq);
+                        const float urgency = (safeR - bDist) / safeR;
+                        desiredDir += (away / bDist) * (1.2f + 2.4f * urgency);
                     }
                 }
 
@@ -4481,15 +4707,28 @@ int main() {
                     std::sin(boss.orbitPhase * 1.4f) * 55.0f,
                     std::sin(boss.orbitPhase) * 265.0f,
                 };
-                const Vec3 targetPos{
+                const Vec3 rawTargetPos{
                     std::clamp(shipPos.x + flankOffset.x, simCfg.worldBounds.min.x + 80.0f, simCfg.worldBounds.max.x - 80.0f),
                     std::clamp(shipPos.y + flankOffset.y, simCfg.worldBounds.min.y + 80.0f, simCfg.worldBounds.max.y - 80.0f),
                     std::clamp(shipPos.z + flankOffset.z, simCfg.worldBounds.min.z + 80.0f, simCfg.worldBounds.max.z - 80.0f),
                 };
+                const Vec3 targetPos = pushOutOfClusters(
+                    rawTargetPos,
+                    {flankOffset.x, flankOffset.y, flankOffset.z},
+                    scene,
+                    simCfg.worldBounds,
+                    kClusterAvoidR + boss.radius + 20.0f);
                 const Vec3 toOrbit = targetPos - boss.position;
                 const float orbitD = std::sqrt(toOrbit.lengthSq());
                 const float bossSpeed = 48.0f + static_cast<float>(wave - 5) * 4.0f;
-                const Vec3 desiredVel = (orbitD > 1e-3f) ? ((toOrbit / orbitD) * bossSpeed) : Vec3{0.0f, 0.0f, 0.0f};
+                const Vec3 clusterPush = computeClusterAvoidance(
+                    boss.position, targetPos, 1.0f, scene, kClusterAvoidR + boss.radius * 0.4f);
+                Vec3 steerDir = ((orbitD > 1e-3f) ? (toOrbit / orbitD) : Vec3{0.0f, 0.0f, 0.0f}) + clusterPush * 0.65f;
+                const float steerLen = steerDir.length();
+                if (steerLen > 1e-4f) {
+                    steerDir = steerDir / steerLen;
+                }
+                const Vec3 desiredVel = steerDir * bossSpeed;
                 boss.velocity += (desiredVel - boss.velocity) * std::min(1.0f, 2.0f * dt);
                 boss.position += boss.velocity * dt;
 
@@ -4551,7 +4790,12 @@ int main() {
                 }
                 if (boss.hp * 100 <= boss.maxHp * 65 && boss.summonCooldown <= 0.0f && activeAliens < 10) {
                     AlienShip escort;
-                    escort.position = boss.position + toVec3(bLeft) * 44.0f;
+                    escort.position = pushOutOfClusters(
+                        boss.position + toVec3(bLeft) * 44.0f,
+                        toVec3(bLeft),
+                        scene,
+                        simCfg.worldBounds,
+                        kClusterAvoidR + 24.0f);
                     escort.radius = 7.5f;
                     escort.hp = 3;
                     escort.maxHp = 3;
@@ -4653,7 +4897,7 @@ int main() {
                     alienBolts.clear();
                     missiles.clear();
                     spawnAlienSquadron(aliens, scene, simCfg, wave, score, fxRng);
-                    spawnAlienBoss(boss, simCfg, wave, ship, fxRng);
+                    spawnAlienBoss(boss, scene, simCfg, wave, ship, fxRng);
                     activeAliens = static_cast<int>(aliens.size());
                     coresRemaining = nextCores;
                     if (boss.active) {
@@ -4678,7 +4922,7 @@ int main() {
                     if ((jumped || newPhase != prevPhase) && kPhases[newPhase].fleetSize > 0) {
                         bolts.clear();
                         shipTrail.clear();
-                        startFleetCutscene(cutscene, newPhase, ship, simCfg, aliens, boss);
+                        startFleetCutscene(cutscene, newPhase, ship, scene, simCfg, aliens, boss);
                     }
                 }
             }

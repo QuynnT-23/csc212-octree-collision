@@ -67,7 +67,7 @@ SimulationScene generateScene(const SimulationConfig& cfg, DistributionMode mode
     std::uniform_real_distribution<float> distV(-cfg.maxSpeed, cfg.maxSpeed);
     std::uniform_real_distribution<float> orbitJitter(0.85f, 1.15f);
 
-    if (mode == DistributionMode::Clustered) {
+    if (mode == DistributionMode::Clustered || mode == DistributionMode::Mixed) {
         const std::size_t hubCount = std::max<std::size_t>(1, cfg.clusterCount);
         scene.clusterHubs.reserve(hubCount);
         const float hubPad = cfg.clusterStdDev * 3.0f + cfg.maxRadius;
@@ -81,6 +81,14 @@ SimulationScene generateScene(const SimulationConfig& cfg, DistributionMode mode
         for (std::size_t h = 0; h < hubCount; ++h) {
             scene.clusterHubs.push_back({hx(rng), hy(rng), hz(rng)});
         }
+        if (mode == DistributionMode::Clustered) {
+            scene.clusteredBodyCount = cfg.bodyCount;
+        } else {
+            const float clampedFrac = std::clamp(cfg.mixedClusterFraction, 0.0f, 1.0f);
+            scene.clusteredBodyCount = std::min(
+                cfg.bodyCount,
+                static_cast<std::size_t>(std::llround(static_cast<double>(cfg.bodyCount) * clampedFrac)));
+        }
     }
 
     std::normal_distribution<float> clusterOffset(0.0f, cfg.clusterStdDev);
@@ -91,7 +99,7 @@ SimulationScene generateScene(const SimulationConfig& cfg, DistributionMode mode
         Vec3 pos;
         Vec3 vel;
 
-        if (mode == DistributionMode::Uniform) {
+        if (i >= scene.clusteredBodyCount || scene.clusterHubs.empty()) {
             pos = {distX(rng), distY(rng), distZ(rng)};
             vel = {distV(rng), distV(rng), distV(rng)};
         } else {
@@ -142,21 +150,23 @@ void stepSimulation(std::vector<Body>& bodies, const AABB& worldBounds, float dt
 }
 
 void stepSimulation(SimulationScene& scene, const SimulationConfig& cfg, float dt) {
-    if (scene.clusterHubs.empty()) {
+    if (scene.clusterHubs.empty() || scene.clusteredBodyCount == 0) {
         stepSimulation(scene.bodies, cfg.worldBounds, dt);
         return;
     }
 
     const std::size_t hubCount = scene.clusterHubs.size();
+    const std::size_t clusteredLimit = std::min(scene.clusteredBodyCount, scene.bodies.size());
     const float k = cfg.clusterOrbitStiffness;
 
     for (std::size_t i = 0; i < scene.bodies.size(); ++i) {
         Body& b = scene.bodies[i];
-        const Vec3& hub = scene.clusterHubs[i % hubCount];
-
-        // Symplectic Euler harmonic orbital pull keeps clusters swirling steadily.
-        const Vec3 toHub = hub - b.position;
-        b.velocity += toHub * (k * dt);
+        if (i < clusteredLimit) {
+            const Vec3& hub = scene.clusterHubs[i % hubCount];
+            // Symplectic Euler harmonic orbital pull keeps clusters swirling steadily.
+            const Vec3 toHub = hub - b.position;
+            b.velocity += toHub * (k * dt);
+        }
         b.position += b.velocity * dt;
         bounceWithinWorld(b, cfg.worldBounds);
     }

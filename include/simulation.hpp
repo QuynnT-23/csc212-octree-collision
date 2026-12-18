@@ -11,6 +11,7 @@ namespace octcol {
 enum class DistributionMode {
     Uniform,
     Clustered,
+    Mixed,
 };
 
 struct SimulationConfig {
@@ -22,12 +23,14 @@ struct SimulationConfig {
     std::size_t clusterCount = 4;
     float clusterStdDev = 24.0f;
     float clusterOrbitStiffness = 0.8f;
+    float mixedClusterFraction = 0.65f;
     uint32_t seed = 212;
 };
 
 struct SimulationScene {
     std::vector<Body> bodies;
     std::vector<Vec3> clusterHubs;
+    std::size_t clusteredBodyCount = 0;
 };
 
 SimulationScene generateScene(const SimulationConfig& cfg, DistributionMode mode);

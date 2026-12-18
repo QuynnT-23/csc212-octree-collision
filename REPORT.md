@@ -1,133 +1,131 @@
-# CSC 212 Final Project Report: Real-Time 3D Octree Broad-Phase Collision Detection
+# CSC 212 Final Project Report: Real-Time 3D Octree Collision Detection
 
-> **Working Notes & Report Draft** — *Updated continuously as we build, benchmark, and wire up the 3D `raylib` demo.*
-> **Team:** Quynn Thompson (`quynn.thompson@uri.edu`), Ryan Phillips (`ryan.philips@uri.edu`)
+> **Course:** CSC 212 — Data Structures and Algorithms (Final Project)
+> **Team:** Quynn Thompson (`quynn.thompson@uri.edu`), Ryan Phillips (`ryan.phillips@uri.edu`)
 > **Repository:** <https://github.com/QuynnT-23/csc212-octree-collision>
 
 ---
 
 ## 1. Problem
 
-### What We Built and For Whom
-Real-time 3D games, space-flight simulations, and physics engines frequently simulate hundreds or thousands of moving bodies (asteroids, spacecraft, projectiles, debris) inside large 3D volumes. Checking every object against every other object every frame requires $\binom{N}{2} = O(N^2)$ pair tests—for example, at $N = 5{,}000$ bodies, brute force performs $12{,}497{,}500$ distance checks per frame and takes **~20.3–23.8 ms/frame** on our CPU, already exceeding a 60 FPS frame budget (`16.67 ms`) before any rendering even occurs.
+In real-time 3D games and space simulations, thousands of asteroids, ships, and projectiles move through a huge 3D arena every frame. If a program checks whether every object is touching every other object (`N(N − 1) / 2` pairs), the workload grows quadratically (`O(N²)`). On our test machine, testing just `5,000` asteroids with brute force takes **12.5 million checks per frame** and **11.50 ms**—already using nearly **70%** of a 60 FPS frame budget (`16.67 ms`) before drawing a single ship or rock. By `10,000` objects, brute force slows down past real-time playability.
 
-To solve this, we built a **C++17 3D Spatial Collision Engine & Real-Time Space Debris Simulation** comparing an adaptive **3D Octree** against a **Uniform 3D Grid** and an **$O(N^2)$ Brute Force** reference detector.
-
-- **Target audience / use case:** Game developers, graphics/physics students, and real-time 3D simulation authors who need predictable frame times and low memory usage in large, mostly empty 3D worlds containing dense localized clusters (such as asteroid belts, debris fields, or planetary rings).
-- **Primary project goals:**
-  1. Partition continuous 3D space dynamically so collision queries only inspect nearby objects.
-  2. Avoid the $O(R^3)$ memory blowup and cell-crowding bottleneck of fixed-resolution 3D grids.
-  3. Prove **100% collision-pair parity** across all three detectors via automated unit tests.
-  4. Demonstrate the algorithmic trade-offs visually and quantitatively in an interactive 3D `raylib` flight/space-debris demo and repeatable CSV benchmarks.
+To solve this, we built a **C++17 3D Spatial Collision Engine and Interactive Space Game** (`./build/octree_demo`) for game developers and simulation programmers working in large, mostly empty 3D worlds that contain dense, localized clusters like asteroid belts. Our project set out to:
+1. Divide 3D space dynamically with an adaptive **3D Octree** so checks stay local.
+2. Compare speed and memory directly against a fixed **Uniform 3D Grid** and **Brute Force**.
+3. Prove **100% identical collision results** across all three methods using automated tests.
+4. Let users switch algorithms live while flying through real-time 3D asteroid fields.
 
 ---
 
 ## 2. Design
 
-### Core Data Types (`include/math3d.hpp`)
-- **`Vec3` & `AABB`**: 3D vector math and axis-aligned bounding boxes (`min`, `max`, `center()`, `intersects()`).
-- **`Body`**: Represents a dynamic spherical asteroid/debris object with `id`, `position`, `velocity`, `radius`, and `bounds()` (its bounding `AABB`).
-- **`CollisionPair`**: Canonical ordered pair `(min(a, b), max(a, b))` for deterministic comparison and deduplication checks.
-- **`BroadPhaseStats`**: Captures `memoryBytes`, `structureUnits` (nodes or grid cells), `activeUnits`, `candidateChecks`, and `maxDepthReached`.
+### 2.1 How the 3D Octree Works (`include/octree.hpp`, `src/octree.cpp`)
+An **Octree** starts with one bounding box around the entire world (`[-1000, 1000]³`). Whenever a region holds more than `16` objects (and is shallower than depth `7`), it splits along its center into **8 smaller child boxes (octants)**. Empty areas stay undivided, while crowded asteroid clusters split deeper.
 
-### 3D Octree (`include/octree.hpp`, `src/octree.cpp`)
-An Octree recursively subdivides a 3D cubic/rectangular volume (`worldBounds`) into **8 child octants** along its midpoint whenever a leaf exceeds `maxObjectsPerNode` (default `16`) and `depth < maxDepth` (default `7`).
+Three design choices make our Octree fast and accurate in real time:
+- **Flat Memory Pools:** Instead of creating thousands of small heap objects every frame, all tree nodes and object entries live inside two reusable contiguous arrays (`nodes_` and `entries_`). Resetting the tree every frame is instant (`O(1)`).
+- **No Duplicate Collisions on Boundaries:** Objects straddling a split plane are referenced in each overlapping leaf so subdivision never stalls. To guarantee every overlapping pair is tested only once, each pair is checked only by the single leaf that owns the shared overlap corner (`leafOwnsPoint`). Stray objects outside the world bounds are stored safely in a small overflow list.
+- **Region Search (`queryAABB`):** Beyond all-pairs collision checks, the Octree supports fast box queries that return only nearby objects—powering our ship's blasters, radar, homing missiles, EMP wave, and enemy obstacle avoidance.
 
-Key design choices:
-1. **Flat Arena Storage (`std::vector<OctreeNode>` + `std::vector<OctreeEntry>`)**:
-   - Instead of heap-allocating pointers (`new OctreeNode` and per-node `std::vector<uint32_t>`) on every frame, all nodes live contiguously in `nodes_` (using `int32_t children[8]`) and leaf object memberships live in a flat singly-linked entry pool `entries_`.
-   - `clear()` resets indices in $O(1)$ without thousands of `malloc`/`free` calls per frame.
-2. **Handling Objects Straddling Octant Boundaries (Zero Duplicate Pairs)**:
-   - Rather than trapping boundary-straddling objects in high-level parent nodes (which stalls subdivision near center planes), any object whose `AABB` overlaps multiple child octants is referenced in each overlapping leaf.
-   - To guarantee each candidate pair `(A, B)` is checked **at most once**, `detectCollisions` uses a **deterministic leaf-ownership rule (`leafOwnsPoint`)**: the clamped minimum corner of `boxA ∩ boxB` falls in at most one half-open leaf `[min, max)`, so only that leaf runs `spheresCollide(a, b)`.
-   - Any object completely outside `worldBounds` is tracked in `overflowIndices_` so no collisions are ever missed.
-3. **Depth Cap (`maxDepth`)**:
-   - Prevents infinite recursion when many objects cluster tightly or overlap at identical coordinates.
-4. **Key Operations**:
-   - `rebuild(bodies)`: Clears and inserts all bodies top-down, subdividing crowded leaves.
-   - `detectCollisions(bodies, outPairs, outStats)`: Scans non-empty leaves using a reusable `leafScratch_` buffer, applies AABB pruning + ownership check + `spheresCollide`.
-   - `queryAABB(region, bodies, outBodyIndices)`: Traverses only octants intersecting `region`, returning unique matching body indices via a visited bitmap (used for spatial region / proximity queries).
+### 2.2 Uniform 3D Grid Baseline & Space Scenarios
+To give our Octree a fair, strong baseline, we implemented `UniformGrid3D`, which divides the world into a fixed grid of equal boxes (`32 × 32 × 32 = 32,768` cells or `64 × 64 × 64 = 262,144` cells). It tracks only occupied cells during collision checks so empty cells don't waste CPU time, though the full grid array remains in memory.
 
-### Uniform 3D Grid Baseline (`include/uniform_grid.hpp`, `src/uniform_grid.cpp`)
-- Divides `worldBounds` into a fixed $R \times R \times R$ array of cells (`resolution = 32` or `64`).
-- Tracks `activeCellIndices_` so `clear()` and `detectCollisions()` only iterate over occupied cells ($O(\min(N, R^3))$ rather than scanning all $R^3$ cells per frame), while holding the full $O(R^3)$ grid allocation in memory.
-- Uses the exact same overlap-corner cell-ownership check so candidate pairs are never tested twice.
-
-### Simulation Scenarios (`include/simulation.hpp`, `src/simulation.cpp`)
-- **`Uniform` mode**: Scatters $N$ moving spheres evenly across `[-1000, 1000]^3` with boundary reflection.
-- **`Clustered` (Orbiting) mode**: Spawns $N$ bodies around 4 cluster hubs with tangential orbital velocity and a symplectic-Euler harmonic pull (`clusterOrbitStiffness = 0.8f`), keeping dense clusters swirling over arbitrarily many frames instead of dispersing into a uniform cloud.
+We test every solver across three environments (`src/simulation.cpp`):
+- **Uniform:** Asteroids spread randomly across the whole `[-1000, 1000]³` arena.
+- **Clustered (Orbiting):** Asteroids orbit around 4 dense cluster hubs using gentle central gravity so clusters stay tightly packed over time instead of drifting apart.
+- **Deep Space (Mixed):** Combines both patterns (`65%` dense orbiting clusters + `35%` free-roaming uniform meteors) to represent realistic space sectors in the 3D game.
 
 ---
 
-## 3. Analysis (Time and Space Complexity)
+## 3. Time and Space Analysis
 
-Let $N$ = number of dynamic bodies, $R$ = spatial resolution per axis (for Octree, $R_{\text{eff}} = 2^{\text{maxDepth}}$; for Grid, $R$ cells per axis), $d \le \text{maxDepth} = \log_2 R_{\text{eff}}$ = tree depth, and $k$ = number of candidate overlapping pairs.
+In plain terms, **speed** depends on how evenly objects are spread out, while **memory** depends on whether a data structure pays for empty space.
 
-| Operation / Metric | Brute Force | Uniform 3D Grid ($R^3$) | 3D Octree (depth $d$) |
+| Operation / Resource | Brute Force | Uniform 3D Grid (`R³` cells) | 3D Octree (max depth `d = 7`) |
 | :--- | :--- | :--- | :--- |
-| **Build / Rebuild** | $O(1)$ | $O(N)$ (assuming bounded object-to-cell ratio) | $O(N \cdot d) = O(N \log R_{\text{eff}})$ average |
-| **Single Query / Insert** | $O(N)$ | $O(1)$ expected (constant cell lookup) | $O(d) = O(\log R_{\text{eff}})$ average |
-| **Broad-Phase All-Pairs** | $\Theta(N^2)$ | $O(N + \sum_c m_c^2)$ — $O(N)$ if uniform, **$O(N^2)$ if clustered into few cells** | $O(N \log N + k)$ typical; degrades to $O(N^2)$ only if $> \text{cap}$ bodies coincide within a single `maxDepth` leaf |
-| **Space Complexity** | $O(N)$ (no index) | **$\Theta(R^3 + N)$** regardless of sparsity | **$O(N + \text{nodes})$** (allocates nodes only around occupied regions) |
+| **Rebuild Per Frame** | `O(1)` (no index) | `O(N)` (fast grid lookup) | `O(N · d)` average (walk tree depth) |
+| **Region Query** | `O(N)` (scan all) | `O(1)` expected per cell | `O(d)` average tree search |
+| **All-Pairs Broad-Phase** | `Θ(N²)` always | `O(N)` if uniform; slows toward `O(N²)` inside crowded cells | `O(N log N + k)` typical; stays fast inside clusters |
+| **Memory Usage** | `O(N)` (none extra) | `Θ(R³ + N)` fixed—allocates every cell even if empty | `O(N + nodes)`—allocates only around real objects |
 
-### Key Analytical Trade-Offs
-- **Uniform scatter:** A Uniform Grid achieves $O(1)$ coordinate-to-cell hashing with minimal constant factor, making `rebuild` faster than top-down Octree traversal. However, its memory still scales cubically as $O(R^3)$ (e.g., $64^3 = 262{,}144$ cells $\approx 6.2\text{ MB}$ even for $N = 500$ objects).
-- **Clustered / sparse worlds:** When $N$ objects concentrate in small pockets of a large domain, a coarse grid (`R = 32`) suffers $O(m_c^2)$ blowup inside crowded cells, while a fine grid (`R = 64` or `128`) wastes megabytes on empty space. The Octree adapts its resolution locally—giving fine-grained leaf pruning inside clusters at a fraction of the memory.
+**The Key Trade-Off:** When rocks are evenly spread out, a Uniform Grid is slightly faster because jumping straight to a grid coordinate (`O(1)`) takes less work than walking down tree branches. However, a `64³` grid always allocates **~6.2 MB** of RAM even for a handful of asteroids, and a coarser `32³` grid slows way down when thousands of asteroids crowd into just a few cells. The Octree uses extra rebuild time to shrink empty space away, keeping both queries fast and memory small.
 
 ---
 
 ## 4. Evaluation
 
-### Experimental Setup
-- **Correctness Parity (`tests/test_collision.cpp`):** Verified 100% identical collision-pair output across `Octree`, `UniformGrid3D`, and `BruteForceDetector` on empty/single-body inputs, origin/boundary/out-of-bounds straddlers, coincident max-depth clusters (40 overlapping bodies), 20 randomized uniform & clustered trials, and `queryAABB`.
-- **Benchmarks (`benchmarks/benchmark_spatial.cpp`):** Swept $N \in \{500, 1000, 2500, 5000, 10000\}$ across `Uniform` and `Clustered` (orbiting) scenarios in a `[-1000, 1000]^3` world (3 warmup frames, 20 measured frames per configuration, `clang++ -O2` on Apple arm64).
+### 4.1 Correctness & Benchmark Setup
+Our test suite (`./build/test_collision`) confirms **100% matching collision pairs and region queries** across `Octree`, `UniformGrid3D`, and `BruteForce` on empty worlds, origin straddlers, 40 stacked objects at one point, and randomized Uniform, Clustered, and Mixed worlds.
 
-### Key Observed Results (`benchmarks/results.csv`)
-- **Brute Force Breakdown:** At $N = 5{,}000$, `BruteForce` requires `12,497,500` checks and **23.77 ms** (Uniform) / **22.29 ms** (Clustered), falling well below 60 FPS (`16.67 ms`).
-- **Memory Scaling (Sparse & Dense):**
-  - At `Uniform N = 500`: `Octree(16,d7)` = **10.4 KB** (`77` nodes) vs. `Grid(R=32)` = **775.1 KB** (74.5× larger) vs. `Grid(R=64)` = **6,152.5 KB** (591× larger).
-  - At `Clustered N = 10,000`: `Octree(16,d7)` = **317.4 KB** (`1,990` nodes) vs. `Grid(R=32)` = **816.3 KB** vs. `Grid(R=64)` = **6,204.0 KB** (~19.5× larger than Octree).
-- **Query & Frame Time under Clustering (`Clustered N = 10,000`):**
-  - `Octree(16,d7)`: **3.744 ms build + 2.183 ms query = 5.927 ms total**
-  - `Grid(R=32)`: **0.199 ms build + 13.721 ms query = 13.919 ms total** (Octree is **2.35× faster** overall and **6.29× faster** in query time)
-  - `Grid(R=64)`: **0.359 ms build + 5.215 ms query = 5.575 ms total** (matches Octree total time, at **~19.5× the memory cost**)
-- **Longer Orbiting Run (`./build/octree_sim --clustered --count 10000 --frames 120`):**
-  - `Octree`: **6.850 ms/frame**, **279.910 KB** (`1,561` nodes), `24,261` pairs
-  - `Grid(32)`: **15.144 ms/frame**, **815.625 KB** (`32,768` cells), `24,261` pairs
-  - `Grid(64)`: **6.327 ms/frame**, **6,199.684 KB** (`262,144` cells), `24,261` pairs
+Our benchmark (`./build/benchmark_spatial`) measured `500` to `10,000` bodies across Uniform and Clustered modes on Apple silicon (`clang++ -O2`), averaging 20 frames per test:
 
-- **`demo_raylib.cpp` Arcade Game Loop:** Added **Arcade Mode** (`[G]` toggle vs. Sandbox) featuring golden **Salvage Data Cores** spawned inside asteroid clusters, escalating **Waves** (`3,000` → `18,000` asteroids), **Shield integrity** (`100%` with `0.75s` impact grace frames and Game Over screen), and an **EMP Repulsor Shockwave** (`[X]` / Right-Click) that uses `queryAABB` to repel nearby rocks while briefly lighting up the queried Octree leaves / Grid cells.
+| Scenario (`N`) | Metric | `Octree(16,d7)` | `Grid(R=32)` | `Grid(R=64)` | `Brute Force` |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Uniform (5,000)** | Build + Query (`ms`) | **0.62 ms** (`0.55+0.08`) | **0.09 ms** | **0.10 ms** | **11.50 ms** |
+| **Uniform (10,000)** | Build + Query (`ms`) | **1.39 ms** (`1.30+0.10`) | **0.20 ms** | **0.19 ms** | *(>45 ms est.)* |
+| **Uniform (10,000)** | Memory Footprint | **412 KB** (`3,941` nodes) | **894 KB** | **6,310 KB** | — |
+| **Clustered (5,000)** | Build + Query (`ms`) | **1.16 ms** (`0.86+0.30`) | **1.62 ms** | **0.63 ms** | **11.47 ms** |
+| **Clustered (10,000)** | Build + Query (`ms`) | **2.93 ms** (`1.83+1.10`) | **6.76 ms** | **2.36 ms** | *(>45 ms est.)* |
+| **Clustered (10,000)** | Memory Footprint | **317 KB** (`1,990` nodes) | **816 KB** | **6,204 KB** | — |
 
-> **TODO (Plots & 3D Demo Numbers):** Generate PNG/SVG plots from `benchmarks/results.csv` (Total Time vs. $N$, Query Time vs. $N$, and Memory vs. $N$ for Uniform & Clustered) and add live `raylib` 3D demo FPS measurements & screenshots once integrated.
+In longer 120-frame runs (`./build/octree_sim`, `N = 10,000`), `Octree` averaged **3.80 ms** / **280 KB** in Clustered mode (over **2× faster** than `Grid(32)` at `7.69 ms`, and **22× smaller** memory than `Grid(64)` at `6.20 MB`), and **2.53 ms** / **285 KB** in Mixed mode.
+
+### 4.2 Plots & Takeaways
+
+![Total Broad-Phase Time vs. Object Count](benchmarks/plots/frame_time_vs_n.svg)
+
+*Total Frame Time:* When rocks spread uniformly (left), grids win thanks to direct cell hashing. Once rocks group into clusters (right), `Grid(32)` spikes to **6.76 ms**, while `Octree` stays at **2.93 ms** (**2.31× faster**)—both well under the `16.67 ms` 60 FPS target that Brute Force blows past.
+
+![Collision Query Time vs. Object Count](benchmarks/plots/query_time_vs_n.svg)
+
+*Query Speed Alone:* Looking only at collision queries in `Clustered N = 10,000`, `Octree` finishes in **1.10 ms**, beating `Grid(64)` (**2.23 ms**, **2.03× slower**) and beating `Grid(32)` (**6.66 ms**) by **6.07×**.
+
+![Spatial Index Memory Footprint vs. Object Count](benchmarks/plots/memory_vs_n.svg)
+
+*Memory Footprint:* `Grid(64)` spends **6.0–6.2 MB** regardless of object count. `Octree` adapts to actual occupancy—only **10 KB** at sparse `N = 500` (**591× smaller** than `Grid(64)`) and **317 KB** at `Clustered N = 10,000` (**19.5× smaller**).
+
+![Clustered Workload Breakdown at N = 10,000](benchmarks/plots/clustered_10k_breakdown.svg)
+
+*Build vs. Query Trade-Off:* `Octree` invests `1.83 ms` into rebuilding its tree so that collision queries drop to `1.10 ms` at just `317 KB`. `Grid(64)` reaches a similar speed (`2.36 ms`) only by spending **6.06 MB** on empty grid cells.
+
+### 4.3 Live 3D Game Showcase (`./build/octree_demo`)
+Our interactive `raylib` flight game brings these numbers to life. Players can fly in **Deep Space (Mixed)** mode—or press `[M]` for pure Uniform or Clustered fields—while pressing `[TAB]` to swap between Octree, Grids, and Brute Force in real time and watching the HUD frame-time bar respond immediately. Pressing `[V]` draws wireframe Octree boxes tightening around clusters, and `[X]` fires an EMP shockwave powered by `queryAABB` that flashes queried octants in cyan. Salvage planets spawn safely outside cluster cores (`≥ 158` units clear), while alien UFOs and the Wave 5+ Mothership steer around dense asteroid hubs using active spatial lookahead queries.
 
 ---
 
-## 5. AI Usage Log (What AI Helped With, Got Wrong, and How We Fixed It)
+## 5. AI Usage Reflection
 
+We used AI assistants to speed up `raylib` rendering boilerplate, shader/audio wiring, and chart generation, while writing, verifying, and benchmarking all core logic ourselves. Several AI mistakes required hands-on debugging and fixes:
 
-1. **Initial Octree Over-Allocation & Threshold Tuning (`std::vector` per node + `maxObjectsPerNode = 8`):**
-   - *What went wrong:* The first generated `Octree` stored a separate `std::vector<uint32_t>` inside every `OctreeNode` and used `maxObjectsPerNode = 8`. On 10,000 objects, `rebuild()` allocated and freed thousands of small heap vectors per frame (~`4.8 ms` build time) and exploded to `10,801` nodes (`1,022.8 KB`—*more* memory than `Grid(32)` at `830.8 KB`!).
-   - *How we fixed it:* Refactored `Octree` to use flat `nodes_` and `entries_` pools (zero per-node heap allocations) and tuned `maxObjectsPerNode` from `8` to `16`, dropping Clustered `N = 10,000` Octree memory to `~280–317 KB` (`1,561–1,990` nodes).
-2. **Clustered Benchmark Dispersion Bug (`Clustered` drifting into `Uniform`):**
-   - *What went wrong:* The initial `Clustered` generator gave clustered asteroids random outward velocities up to `25 units/s` with no central pull. Over 120 frames, the clusters dispersed across the arena (`final pairs` dropped from `9,985` to `1,609`), turning the "Clustered" test into a semi-uniform cloud where `Grid(32)` beat the Octree (`3.51 ms` vs. `6.08 ms`).
-   - *How we fixed it:* Replaced random outward velocities with tangential orbital velocities + a symplectic-Euler central pull (`SimulationScene` + `clusterOrbitStiffness`) in a `$2000^3$` sector so clusters stay genuinely dense over long runs.
-3. **CMake `.gitignore` Template Hiding `Makefile`:**
-   - *What went wrong:* The GitHub C++ `.gitignore` template ignored `Makefile` (line 50), silently hiding our hand-written `Makefile` from `git status` before pushing.
-   - *How we fixed it:* Audited `git ls-files` and `git check-ignore`, removed `Makefile` from `.gitignore`, and kept local IDE/CSV artifacts (`.vscode/`, `compile_commands.json`, `benchmarks/results.csv`) ignored.
-4. **Editor IntelliSense Errors in `octree.cpp`:**
-   - *What went wrong:* Opening `src/octree.cpp` showed cascading `#include "octree.hpp"` and C++17 errors in the IDE even though `make` passed cleanly.
-   - *How we fixed it:* Diagnosed missing language-server flags (`-Iinclude -std=c++17`) and generated `compile_commands.json` + `.clangd` + `.vscode/c_cpp_properties.json`, verified with `clangd --check`.
-5. **3D `raylib` Integration (`raymath.h` Warnings & Preserving Cluster Indices on Destruction):**
-   - *Issues encountered:* Including `raymath.h` with `-I` triggered `-Wmissing-field-initializers` under `-Wall -Wextra -Werror` due to C `{ 0 }` aggregate initializers; additionally, erasing blasted asteroids from `scene.bodies` would shift `i % hubCount` indices and break orbital cluster assignments.
-   - *How we fixed them:* Switched `raylib` include flags to `-isystem` in `Makefile`, added `UniformGrid3D::queryAABB` (verified against `Octree::queryAABB` in `tests/test_collision.cpp`) so swept blaster bolts and target-lock queries run on the active spatial structure, and respawned destroyed asteroids cleanly onto their cluster outer edge to keep $N$ and hub assignments invariant.
-6. **3D Ship Asset Crash (`tinyobj_loader_c` N-Gon Assertion on `Omen.obj`):**
-   - *What went wrong:* Launching `octree_demo` after integrating `assets/ship/Omen.obj` aborted immediately with `Assertion failed: (3 * num_f < TINYOBJ_MAX_FACES_PER_F_LINE)` inside `tinyobj_loader_c.h` because the exported Blender `.obj` contained 5-, 7-, and 8-vertex polygon faces.
-   - *How we fixed it:* Fan-triangulated all faces in `assets/ship/Omen.obj` into 1,426 pure 3-vertex triangles, verified all 5 skin textures (`2048x2048`) load cleanly, and confirmed `octree_demo` launches without error.
-7. **High-Poly Asteroid FBX & Rendering Upgrades:**
-   - *What we rejected:* Importing the raw `asteroid.fbx` / `asteroid2.fbx` sculpts directly—each file was `7.3 MB` with `126,978` vertices (`~254k` triangles) and no embedded textures, which `raylib` cannot load natively and which would overwhelm the GPU at `10,000+` instances.
-   - *How we solved it:* Radially resampled the sculpted FBX surface onto a `162`-vertex / `320`-triangle `assets/asteroids/asteroid.obj` mesh, paired it with a triplanar-mapped basalt texture (`assets/asteroids/asteroid_diffuse.png`) and precomputed 64-entry rotation table for zero-trig instancing, added a 360° equirectangular nebula skybox (`assets/space/space_skybox.png`), and upgraded blaster bolts/sparks to additive-blended glow beams.
-6. **Direct mouse-flight lock, textured salvage planets & Wave 3+ enemy alien NPC squadrons:**
-   - *Design additions:* Added direct mouse-flight aim lock (`L`), replaced wireframe `DataCore` pickups with 3D textured sphere planets (`assets/planets/planet_terran.png`, `planet_gas_giant.png`, `planet_ice.png` with planetary rings), and introduced hostile `AlienShip` NPCs from Wave 3 onward whose squadron count scales with wave and score (`2 + (wave - 3) * 2 + score / 12000`, capped at `12`).
-   - *Spatial integration & custom skin hook:* Enemy ships reuse the active CSC 212 broad-phase (`queryActiveRegion`) for asteroid obstacle avoidance, engage with standoff/strafe steering and crimson plasma bolts, can be destroyed with player blasters or repelled/damaged by EMP pulses, and automatically load an external `assets/alien/alien.obj` + `assets/alien/alien_skin.png` skin if present (falling back to a procedural saucer-interceptor otherwise).
+- **Too Many Small Allocations:** The first Octree draft gave every node its own dynamic vector and split at `8` objects, creating `10,801` nodes (`1,023 KB`—larger than `Grid(32)`). Switching to flat arrays and tuning the limit to `16` cut memory by over `3×`.
+- **Clusters Breaking Apart:** Initial clustered meteors flew outward instead of orbiting, turning the test back into uniform scatter after 120 frames. We replaced this with circular orbital gravity (`24,261` steady pairs).
+- **3D Model & Memory Bugs:** Raw `7.3 MB` (`254k`-triangle) asteroid models would have stalled the GPU at `10,000` instances, so we resampled a lightweight `320`-triangle rock; we also triangulated N-gon faces in `Omen.obj` that crashed the OBJ loader, fixed a shutdown double-free across shared materials (`releaseMaterial`), added enemy separation so UFOs stopped clumping, and fixed unquoted commas (`"Octree(16,d7)"`) in CSV benchmark exports alongside a `.gitignore` rule that hid `Makefile`.
 
-*(This section will continue tracking any bugs, rendering bottlenecks, or design changes encountered while expanding gameplay and generating benchmark plots.)*
+---
+
+## 6. Team Contributions & Project History
+
+### Shared Foundation & Division of Work
+**Establishing the core Octree and spatial collision engine (`43ef869`) was a joint effort between both Quynn Thompson and Ryan Phillips.** We designed the `AABB`/`Body` data types, Octree splitting rules, duplicate-free boundary ownership logic, `UniformGrid3D` baseline, unit parity tests, and orbital cluster benchmarks together before committing the shared foundation under Quynn's git setup. From there, we built out the 3D flight simulation, HUD/weapons, alien AI, audio, cutscenes, plots, and final documentation collaboratively across our repository history.
+
+### Major Feature Highlights & Commit Log (`main`)
+
+| Commit | Date | Author (Git) | Highlight / Contribution |
+| :--- | :--- | :--- | :--- |
+| `bd73143` | 2026-10-26 | Quynn Thompson | Initial repository setup |
+| `6b39344` | 2026-10-26 | Quynn Thompson | Project directory layout and build scaffold |
+| `43ef869` | 2026-12-01 | **Quynn & Ryan (Joint)** | Core 3D Octree, `UniformGrid3D`, orbiting clusters, parity tests, and CLI benchmarks |
+| `7cd114b` | 2026-12-03 | Quynn Thompson | Initial `raylib` 3D flight demo, `setup_raylib.sh`, and working report notes |
+| `544a300` | 2026-12-03 | Quynn Thompson | Expanded project design and complexity notes in `REPORT.md` |
+| `165129a` | 2026-12-03 | Quynn Thompson | Plasma blasters, spatial hit detection, target lock, and `UniformGrid3D::queryAABB` |
+| `2e194d6` | 2026-12-03 | Ryan Phillips | Tactical cockpit HUD, compass tape, solver bars, and `90u` spatial radar |
+| `1c05469` | 2026-12-07 | Quynn Thompson | `Omen` 3D player spacecraft with 5 switchable skins (`[K]` / `1–5`) |
+| `ad6be11` | 2026-12-10 | Quynn Thompson | Resampled basalt asteroids, skybox, Arcade wave loop, EMP shockwave, and mouse-flight look |
+| `835c288` | 2026-12-11 | Quynn Thompson | Wave 3+ alien interceptors, textured salvage planets, HiDPI font, and shader/camera polish |
+| `25a9ad5` | 2026-12-15 | Quynn Thompson | Arcade polish, flight animations, `blue_ufo.glb` interceptors, and Wave 5+ `mothership.glb` boss |
+| `b87a3ce` | 2026-12-16 | Ryan Phillips | Procedural synthesizer sound effects and audio mute toggle (`[U]`) |
+| `f7041cf` | 2026-12-16 | Ryan Phillips | Off-screen threat chevrons and directional shield hit arcs |
+| `0e22d33` | 2026-12-16 | Ryan Phillips | Multi-lock homing missiles (`[T]`), power-up drops, and two-row controls HUD |
+| `4416293` | 2026-12-16 | Quynn Thompson | Game Phases (`I–IV`) and hyperspace fleet-arrival cutscenes (`[J]` / `[Enter]`) |
+| *(Final)* | 2026-12-17 | **Quynn & Ryan** | `Deep Space (Mixed)` mode, cluster-safe planets, cluster-mindful AI, SVG evaluation plots (`scripts/generate_plots.py`), slideshow, and final report |

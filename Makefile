@@ -21,7 +21,7 @@ else
     RAYLIB_SYS_LIBS := -lGL -lm -lpthread -ldl -lrt -lX11
 endif
 
-.PHONY: all test bench run demo setup-raylib clean
+.PHONY: all test bench plots run demo setup-raylib clean
 
 all: $(MAIN_BIN) $(TEST_BIN) $(BENCH_BIN)
 
@@ -34,7 +34,7 @@ $(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
 $(MAIN_BIN): $(CORE_OBJS) src/main.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-$(TEST_BIN): $(BUILD_DIR)/octree.o $(BUILD_DIR)/uniform_grid.o tests/test_collision.cpp | $(BUILD_DIR)
+$(TEST_BIN): $(CORE_OBJS) tests/test_collision.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 $(BENCH_BIN): $(CORE_OBJS) benchmarks/benchmark_spatial.cpp | $(BUILD_DIR)
@@ -60,6 +60,9 @@ test: $(TEST_BIN)
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN) --csv benchmarks/results.csv
+
+plots: bench
+	python3 scripts/generate_plots.py
 
 clean:
 	rm -rf $(BUILD_DIR)
